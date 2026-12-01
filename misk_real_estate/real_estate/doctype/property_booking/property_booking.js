@@ -91,6 +91,7 @@ frappe.ui.form.on("Property Booking", {
 			frm._last_generated_installment_dates = generated;
 		}
 		frm.refresh_field("pdc_schedule");
+		_check_pdc_date_order(frm);
 	},
 
 	// Cheque No Prefix — auto-number every PDC row starting from this value, e.g.
@@ -136,6 +137,7 @@ frappe.ui.form.on("Property Booking", {
 	// ── Refresh — build action buttons based on state ─────────────────────────
 	refresh(frm) {
 		frm.trigger("set_unit_filter");
+		_check_pdc_date_order(frm);
 
 		// Advance payment buttons (Booking Amount / Down Payment) — only once the
 		// booking has cleared the full approval workflow (Confirmed / docstatus 1).
@@ -345,6 +347,21 @@ frappe.ui.form.on("Property Booking", {
 		}, 500);
 	},
 
+	// The banner is easy to scroll past on a 39-row table, so say it once more
+	// on the way out. Deliberately NOT a block: a schedule can legitimately be
+	// saved mid-edit, and the approvers downstream see the same banner.
+	before_save(frm) {
+		const bad = _backward_installments(frm);
+		if (bad.length) {
+			frappe.msgprint({
+				title: __("Instalment dates run backwards"),
+				indicator: "orange",
+				message: __("Saving anyway. Check these rows \u2014 a date earlier than the row above it will be invoiced years early:")
+					+ "<br><br>" + _describe_backward(bad).join("<br>"),
+			});
+		}
+	},
+
 	company(frm) {
 		// Only auto-fill default tax template when NOT coming from a Quotation
 		if (frm.doc.company && !frm.doc.taxes_and_charges && !frm.doc.quotation) {
@@ -393,8 +410,12 @@ frappe.ui.form.on("Property Booking", {
 		const max_seq = (frm.doc.pdc_schedule || []).reduce((m, r) => Math.max(m, cint(r.sequence_no)), 0);
 		frappe.model.set_value(cdt, cdn, "sequence_no", max_seq + 1);
 		_check_pdc_total(frm);
+		_check_pdc_date_order(frm);
 	},
-	pdc_schedule_remove(frm) { _check_pdc_total(frm); },
+	pdc_schedule_remove(frm) {
+		_check_pdc_total(frm);
+		_check_pdc_date_order(frm);
+	},
 
 	// New unit rows default to the booking's own Project/Cost Center/Payment
 	// Plan — still overridable per row.
@@ -575,6 +596,12 @@ function _recalculate_row(frm, cdt, cdn) {
 
 // ── PDC Schedule: recalc net/tax when user edits Total Amount ────────────────
 frappe.ui.form.on("PDC Schedule", {
+	// Real-time: the banner and the toast appear as soon as the date leaves the
+	// field, not at save time.
+	cheque_date(frm, cdt, cdn) { _check_pdc_date_order(frm, cdn); },
+	// Retyping the type changes which rows are compared at all.
+	installment_type(frm, cdt, cdn) { _check_pdc_date_order(frm, cdn); },
+
 	amount(frm, cdt, cdn) {
 		const apply = (rate) => {
 			const total = flt(locals[cdt][cdn].amount);
@@ -653,6 +680,79 @@ function _check_pdc_total(frm) {
 		const colors = { "Draft": "gray", "Confirmed": "blue", "Closed": "green", "Cancelled": "red" };
 		frm.page.set_indicator(frm.doc.status, colors[frm.doc.status] || "gray");
 	}
+}
+
+// ── PDC Schedule: instalment dates must run forwards ─────────────────────────
+// A row dated before the row above it is almost always a mistyped YEAR (the day
+// and month come out right, the year stays on the booking year). Nothing used
+// to notice: the row looked due, so the auto-invoice job billed the customer up
+// to three years early, and it only ever surfaced as a customer complaint.
+//
+// ONLY Instalment rows are compared, and only against the previous Instalment.
+// Booking Amount, Down Payment and Owners Association Fee are billed on their
+// own terms and may legitimately sit on any date, so they are skipped entirely
+// rather than compared against their neighbours.
+function _backward_installments(frm) {
+	const rows = (frm.doc.pdc_schedule || []).filter(
+		(r) => r.installment_type === "Installment" && r.cheque_date
+	);
+	const bad = [];
+	for (let i = 1; i < rows.length; i++) {
+		// cheque_date is held in system format (YYYY-MM-DD), so a plain string
+		// compare is a date compare.
+		if (rows[i].cheque_date < rows[i - 1].cheque_date) {
+			bad.push({ row: rows[i], prev: rows[i - 1] });
+		}
+	}
+	return bad;
+}
+
+function _describe_backward(bad) {
+	return bad.map((b) =>
+		__("Row {0}: {1} is before row {2} ({3})", [
+			b.row.idx,
+			frappe.datetime.str_to_user(b.row.cheque_date),
+			b.prev.idx,
+			frappe.datetime.str_to_user(b.prev.cheque_date),
+		])
+	);
+}
+
+// Debounced per form: setting First Installment Date re-dates up to 40 rows in
+// one go, and each one fires the child trigger. Without this the user would get
+// forty banners and forty toasts for a single action.
+// `edited` is the name of the row the user just touched, when there is one.
+// The toast then speaks about THAT row rather than whichever offender happens
+// to be last in the table, which is what the user is looking at.
+function _check_pdc_date_order(frm, edited) {
+	if (!frm._date_order_check) {
+		frm._date_order_check = frappe.utils.debounce((edited_row) => {
+			const bad = _backward_installments(frm);
+			if (!bad.length) {
+				if (frm._date_order_flagged) {
+					frm.dashboard.clear_headline();
+					frm._date_order_flagged = false;
+				}
+				return;
+			}
+			frm._date_order_flagged = true;
+			frm.dashboard.set_headline(
+				`<div class="text-danger"><b>${__("Instalment dates run backwards")}</b><br>`
+				+ _describe_backward(bad).join("<br>")
+				+ `</div>`
+			);
+			if (edited_row) {
+				const i = bad.findIndex((b) => b.row.name === edited_row);
+				// Only shout when the row just edited is itself out of order. Fixing
+				// one row while others are still wrong shouldn't fire a toast about
+				// a row the user isn't looking at - the banner already lists those.
+				if (i !== -1) {
+					frappe.show_alert({ message: _describe_backward(bad)[i], indicator: "red" }, 10);
+				}
+			}
+		}, 300);
+	}
+	frm._date_order_check(edited);
 }
 
 // ── Advance Payments: Booking Amount & Down Payment invoice/payment buttons ───
