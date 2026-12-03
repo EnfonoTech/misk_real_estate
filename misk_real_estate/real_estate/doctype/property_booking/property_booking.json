@@ -2,31 +2,36 @@
  "actions": [],
  "allow_import": 1,
  "allow_rename": 1,
- "autoname": "PB-.YYYY.-.####",
+ "autoname": "naming_series:",
  "creation": "2026-05-12 10:30:00",
  "doctype": "DocType",
  "document_type": "Document",
  "engine": "InnoDB",
  "field_order": [
+  "naming_series",
   "customer",
   "customer_name",
   "mobile_no",
-  "column_break_1",
   "customer_bank_account",
+  "payment_plan",
+  "column_break_1",
   "company",
   "sales_person",
   "invoice_generation",
+  "booking_date",
+  "down_payment_date",
   "column_break_jlmv",
   "reservation",
   "quotation",
   "installment_progress",
   "workflow_state",
   "status",
-  "booking_date",
+  "section_break_dimensions",
+  "project",
+  "column_break_dim",
+  "cost_center",
   "section_break_ideo",
   "property_unit",
-  "down_payment_date",
-  "payment_plan",
   "section_tax_total",
   "taxes_and_charges",
   "total_unit_price",
@@ -42,12 +47,28 @@
   "table_total",
   "expected_table_total",
   "table_difference",
-  "section_break_pdc",
+  "pdc_schedule_section",
   "cheque_prefix",
+  "column_break_abwe",
+  "first_installment_date",
+  "section_break_pdc",
   "pdc_schedule",
   "amended_from"
  ],
  "fields": [
+  {
+   "default": "PB-.YYYY.-.####",
+   "fieldname": "naming_series",
+   "fieldtype": "Select",
+   "label": "Series",
+   "no_copy": 1,
+   "options": "PB-.YYYY.-.####",
+   "print_hide": 1,
+   "reqd": 1,
+   "set_only_once": 1,
+   "hidden": 1,
+   "read_only": 1
+  },
   {
    "fieldname": "customer",
    "fieldtype": "Link",
@@ -55,6 +76,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Customer",
+   "link_filters": "[[\"Customer\", \"company\", \"=\", \"eval:doc.company\"]]",
    "options": "Customer",
    "reqd": 1,
    "search_index": 1
@@ -91,6 +113,27 @@
    "in_list_view": 1,
    "label": "Booking Date",
    "reqd": 1
+  },
+  {
+   "fieldname": "section_break_dimensions",
+   "fieldtype": "Section Break",
+   "label": "Accounting Dimensions"
+  },
+  {
+   "fieldname": "project",
+   "fieldtype": "Link",
+   "label": "Project",
+   "options": "Project"
+  },
+  {
+   "fieldname": "column_break_dim",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "cost_center",
+   "fieldtype": "Link",
+   "label": "Cost Center",
+   "options": "Cost Center"
   },
   {
    "fieldname": "company",
@@ -255,15 +298,22 @@
   },
   {
    "fieldname": "section_break_pdc",
-   "fieldtype": "Section Break",
-   "label": "PDC Schedule"
+   "fieldtype": "Section Break"
   },
   {
+   "allow_on_submit": 1,
+   "fieldname": "first_installment_date",
+   "fieldtype": "Date",
+   "label": "First Installment Date"
+  },
+  {
+   "allow_on_submit": 1,
    "fieldname": "cheque_prefix",
    "fieldtype": "Data",
    "label": "Cheque No Prefix"
   },
   {
+   "allow_on_submit": 1,
    "fieldname": "pdc_schedule",
    "fieldtype": "Table",
    "label": "PDC Schedule",
@@ -293,6 +343,16 @@
    "fieldtype": "Link",
    "label": "Payment Plan",
    "options": "Payment Plan"
+  },
+  {
+   "fieldname": "pdc_schedule_section",
+   "fieldtype": "Section Break",
+   "hide_border": 1,
+   "label": "PDC Schedule"
+  },
+  {
+   "fieldname": "column_break_abwe",
+   "fieldtype": "Column Break"
   }
  ],
  "is_submittable": 1,
@@ -315,11 +375,11 @@
    "link_fieldname": "property_booking"
   }
  ],
- "modified": "2026-07-07 21:52:37.704586",
+ "modified": "2026-08-05 09:24:09.400086",
  "modified_by": "Administrator",
  "module": "Real Estate",
  "name": "Property Booking",
- "naming_rule": "Expression",
+ "naming_rule": "By \"Naming Series\" field",
  "owner": "Administrator",
  "permissions": [
   {

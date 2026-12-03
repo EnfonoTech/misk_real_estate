@@ -20,7 +20,7 @@
    "fieldname": "status",
    "fieldtype": "Select",
    "label": "Status",
-   "options": "\nPending\nSent to Bank\nIn Batch\nDeposited\nCleared\nBounced\nSubstituted\nCancelled\nReturned"
+   "options": "\nPending\nSent to Bank\nIn Batch\nDeposited\nPartially Cleared\nCleared\nBounced\nSubstituted\nCancelled\nReturned"
   },
   {
    "fieldname": "from_date",
@@ -36,7 +36,7 @@
  "is_standard": "Yes",
  "javascript": "",
  "json": "",
- "modified": "2026-05-24 00:00:00",
+ "modified": "2026-10-22 10:00:00",
  "module": "Real Estate",
  "name": "PDC Status Report",
  "owner": "Administrator",

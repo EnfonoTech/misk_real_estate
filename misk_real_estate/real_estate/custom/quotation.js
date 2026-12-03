@@ -16,9 +16,20 @@ frappe.ui.form.on("Quotation", {
 
 	refresh(frm) {
 		_set_item_query(frm);
+		_set_party_query(frm);
 		_add_action_buttons(frm);
 	},
 });
+
+// ── Restrict the Party picker to the Quotation's own Company ─────────────────
+// party_name is a Dynamic Link (Customer or Lead depending on quotation_to) —
+// Lead has no company concept, so only filter when the target is Customer.
+function _set_party_query(frm) {
+	frm.set_query("party_name", () => {
+		if (frm.doc.quotation_to !== "Customer") return {};
+		return { filters: { company: frm.doc.company || "" } };
+	});
+}
 
 frappe.ui.form.on("Quotation Item", {
 	// Building changed — clear unit and re-apply item filter
@@ -88,23 +99,37 @@ frappe.ui.form.on("Quotation Item", {
 	// Rate changes → recalculate
 	rate(frm, cdt, cdn) { _recalc_row(cdt, cdn); },
 
-	// Down Payment % → calculate amount + recalc installment
+	// Down Payment % → calculate amount + recalc installment. Guarded by
+	// frm._skip_dp_sync (see down_payment_amount below) — without it, this
+	// and down_payment_amount call each other back-to-back: typing an amount
+	// computes % (rounded to 3dp), which immediately re-computes amount FROM
+	// that rounded %, silently drifting the user's typed value (e.g. Property
+	// Booking hit this exact bug: 16000 -> 15999.984 — same pattern here).
 	down_payment_percentage(frm, cdt, cdn) {
+		if (frm._skip_dp_sync) return;
 		const row = locals[cdt][cdn];
 		const price = flt(row.rate);
 		if (!price || !row.down_payment_percentage) return;
+		frm._skip_dp_sync = true;
 		frappe.model.set_value(cdt, cdn, "down_payment_amount",
-			flt((price * flt(row.down_payment_percentage) / 100).toFixed(3)));
+			flt((price * flt(row.down_payment_percentage) / 100).toFixed(3)))
+			.then(() => { frm._skip_dp_sync = false; });
 		_recalc_row(cdt, cdn);
 	},
 
-	// Down Payment Amount → back-calculate % + recalc installment
+	// Down Payment Amount → back-calculate % + recalc installment. See
+	// down_payment_percentage above for why _skip_dp_sync exists — set_value's
+	// own trigger fires async, so the flag is cleared via .then(), not right
+	// after the call, so it actually holds while the reverse handler would run.
 	down_payment_amount(frm, cdt, cdn) {
+		if (frm._skip_dp_sync) return;
 		const row = locals[cdt][cdn];
 		const price = flt(row.rate);
 		if (!price || !row.down_payment_amount) return;
+		frm._skip_dp_sync = true;
 		frappe.model.set_value(cdt, cdn, "down_payment_percentage",
-			flt((flt(row.down_payment_amount) / price * 100).toFixed(3)));
+			flt((flt(row.down_payment_amount) / price * 100).toFixed(3)))
+			.then(() => { frm._skip_dp_sync = false; });
 		_recalc_row(cdt, cdn);
 	},
 
@@ -169,15 +194,20 @@ function _open_new_reservation(frm, item) {
 				const doc = frappe.model.get_new_doc("Reservation");
 				doc.quotation = frm.doc.name;
 				doc.customer_name = customer;
+				doc.company = frm.doc.company || "";
 
 				const row = frappe.model.add_child(doc, "items");
 				row.unit = item.item_code || "";
 				row.building = item.building || "";
+				row.price_list = item.price_list || frm.doc.selling_price_list || "";
 				row.selling_price = item.rate || 0;
 				row.booking_amount = item.booking_amount || 0;
+				row.down_payment_percentage = item.down_payment_percentage || 0;
 				row.down_payment_amount = item.down_payment_amount || 0;
 				row.proposed_payment_plan = item.payment_plan || frm.doc.payment_plan || "";
 				row.owners_association_fee = item.owners_association_fee || 0;
+				row.number_of_installments = item.number_of_installments || 0;
+				row.monthly_installment = item.monthly_installment || 0;
 
 				frappe.set_route("Form", "Reservation", doc.name);
 			});
@@ -185,13 +215,18 @@ function _open_new_reservation(frm, item) {
 	});
 }
 
-// ── Item query: filter by building + Available units only ─────────────────────
+// ── Item query: filter by building + Available units only + this Quotation's
+// own Company (item's own company override, else its Building's) ────────────
 function _set_item_query(frm) {
 	frm.fields_dict["items"].grid.get_field("item_code").get_query = function(doc, cdt, cdn) {
 		const row = frappe.get_doc(cdt, cdn);
 		const filters = { unit_status: "Available" };
-		if (row && row.building) filters["item_group"] = row.building;
-		return { filters };
+		if (row && row.building) filters["building"] = row.building;
+		if (frm.doc.company) filters["company"] = frm.doc.company;
+		return {
+			query: "misk_real_estate.utils.company.get_units_for_company",
+			filters,
+		};
 	};
 
 	// Price list query: filtered to prices available for this unit

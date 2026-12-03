@@ -11,6 +11,8 @@ Usage:
 import frappe
 from frappe.utils import flt
 
+from misk_real_estate.utils.company import resolve_unit_company
+
 
 # ── Column mappings per sheet ─────────────────────────────────────────────────
 
@@ -91,6 +93,10 @@ def _ensure_item_group(building_name):
         "item_group_name": building_name,
         "parent_item_group": "All Item Groups",
         "is_group": 0,
+        # Units under this Building inherit company from here (get_item_company) —
+        # no per-unit company needed. Set from Misk Real Estate Settings since this
+        # import runs outside any user session and has no other company context.
+        "company": frappe.db.get_single_value("Misk Real Estate Settings", "default_company"),
     }).insert(ignore_permissions=True)
 
 
@@ -112,13 +118,18 @@ def _upsert_item(item_code, item_name, building, unit_type, floor, area, min_dp)
 
     if frappe.db.exists("Item", item_code):
         # Update custom fields only
-        frappe.db.set_value("Item", item_code, {
+        updates = {
             "is_unit": 1,
             "unit_type": unit_type or "",
             "floor_number": floor or "",
             "unit_area_sqft": flt(area),
             "min_down_payment_pct": flt(min_dp) * 100 if flt(min_dp) <= 1 else flt(min_dp),
-        })
+        }
+        # db.set_value bypasses Item.validate() (the item_hooks default), so
+        # resolve it here too — never overrides a company already set.
+        if not frappe.db.get_value("Item", item_code, "company"):
+            updates["company"] = resolve_unit_company(building)
+        frappe.db.set_value("Item", item_code, updates)
         return item_code
 
     item = frappe.get_doc({
@@ -136,7 +147,7 @@ def _upsert_item(item_code, item_name, building, unit_type, floor, area, min_dp)
         "unit_area_sqft": flt(area),
         "min_down_payment_pct": flt(min_dp) * 100 if flt(min_dp) <= 1 else flt(min_dp),
     })
-    item.insert(ignore_permissions=True)
+    item.insert(ignore_permissions=True)  # Item.validate (item_hooks) fills `company`
     return item_code
 
 
@@ -282,13 +293,13 @@ def get_import_template():
     ws.row_dimensions[1].height = 24
 
     # Row 2: tip about price list columns
-    ws["B2"] = "Price list columns: header must exactly match a Price List name in the system (e.g. Full Payment, 50% DP Plan)."
+    ws["B2"] = "Price list columns: header must exactly match a Price List name in the system (e.g. Standard Selling, Full Payment, 50% DP Plan)."
     ws["B2"].font = Font(color="7F6000", italic=True)
     ws["B2"].fill = note_fill
-    ws.merge_cells("B2:H2")
+    ws.merge_cells("B2:I2")
 
     # Row 3: data column headers
-    headers = [None, "Floor No.", "Unit No.", "Type", "Area (sqm)", "Full Payment", "50% DP Plan", "20% DP Plan"]
+    headers = [None, "Floor No.", "Unit No.", "Type", "Area (sqm)", "Standard Selling", "Full Payment", "50% DP Plan", "20% DP Plan"]
     for col, val in enumerate(headers, 1):
         cell = ws.cell(row=3, column=col, value=val)
         if val:
@@ -296,7 +307,7 @@ def get_import_template():
             cell.fill = header_fill if col <= 5 else price_fill
             cell.alignment = Alignment(horizontal="center")
 
-    for col, width in [(2,12),(4,12),(5,12),(6,16),(7,14),(8,14)]:
+    for col, width in [(2,12),(4,12),(5,12),(6,16),(7,14),(8,14),(9,14)]:
         ws.column_dimensions[get_column_letter(col)].width = width
 
     output = BytesIO()

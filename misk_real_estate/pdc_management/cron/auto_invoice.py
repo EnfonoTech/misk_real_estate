@@ -14,7 +14,11 @@ def run():
     Creates Sales Invoices for all PDC Schedule rows whose cheque_date <= today.
     Each invoice is raised on its own cheque date — no fixed day-of-month needed.
     Callable manually: bench --site <site> execute misk_real_estate.pdc_management.cron.auto_invoice.run
+    Skips entirely if Misk Real Estate Settings.auto_create_invoices is off —
+    the manual "Create Missing Invoices" action still works either way.
     """
+    if not frappe.db.get_single_value("Misk Real Estate Settings", "auto_create_invoices"):
+        return
     _generate_due_invoices()
 
 
@@ -42,8 +46,10 @@ def _generate_due_invoices():
             ps.status,
             pb.customer,
             ps.unit,
+            ps.unit_breakdown,
             pb.company,
-            pb.taxes_and_charges
+            pb.taxes_and_charges,
+            pb.sales_person
         FROM `tabPDC Schedule` ps
         INNER JOIN `tabProperty Booking` pb ON pb.name = ps.parent
         WHERE pb.docstatus = 1
@@ -61,12 +67,15 @@ def _generate_due_invoices():
         frappe.logger().info("PDC Auto-Invoice: no due PDC rows found.")
         return
 
+    settings = frappe.get_cached_doc("Misk Real Estate Settings")
+    auto_submit = bool(getattr(settings, "auto_submit_invoices", 0))
+
     created = []
     errors = []
 
     for row in due_rows:
         try:
-            si_name = _create_invoice(row)
+            si_name = _create_invoice(row, submit=auto_submit)
             # Link invoice back to PDC Schedule row
             frappe.db.set_value("PDC Schedule", row.schedule_row, "sales_invoice", si_name)
             # Link invoice to the PDC Entry's allocation row so mark_cleared() reconciles AR
@@ -97,25 +106,17 @@ def _create_invoice(row, submit=False, payment_purpose=None):
     (Booking Amount / Down Payment / Installment / Owners Association Fee).
     """
     company = row.company or frappe.defaults.get_user_default("company") or "Misk Real Estate"
-
-    # Use OA-FEE item for Owners Association Fee rows
     settings = frappe.get_cached_doc("Misk Real Estate Settings")
     oa_item = getattr(settings, "oa_fee_item", None)
-    if row.get("installment_type") == "Owners Association Fee" and oa_item:
-        item_code = oa_item
-    else:
-        item_code = row.unit or _get_default_item(company)
-
     taxes_and_charges = row.get("taxes_and_charges") or ""
 
-    if taxes_and_charges:
-        rate = _invoice_item_rate(row, taxes_and_charges)
-        tax_rows = []
-    else:
-        # No transaction-level template — build tax rows from item's Item Tax Template
-        tax_rows = _build_tax_rows_from_item_template(item_code)
-        # Use net_amount when we have tax rows (exclusive); otherwise use total
-        rate = flt(row.get("net_amount") or row.get("amount")) if tax_rows else flt(row.get("amount"))
+    items, tax_rows = build_pdc_row_invoice_items(
+        row, taxes_and_charges, oa_item, company, _get_description(row), row.booking
+    )
+
+    from misk_real_estate.real_estate.doctype.property_booking.property_booking import get_booking_dimensions
+    from misk_real_estate.utils.company import get_sales_team
+    project, cost_center = get_booking_dimensions(row.booking)
 
     posting_date = getdate(row.cheque_date or today())
     due_date = max(posting_date, getdate(row.cheque_date)) if row.cheque_date else posting_date
@@ -124,22 +125,17 @@ def _create_invoice(row, submit=False, payment_purpose=None):
         "doctype": "Sales Invoice",
         "customer": row.customer,
         "company": company,
+        "project": project,
+        "cost_center": cost_center,
         "posting_date": posting_date,
         "set_posting_time": 1,
         "due_date": due_date,
         "taxes_and_charges": taxes_and_charges,
         "taxes": tax_rows,
-        "items": [
-            {
-                "item_code": item_code,
-                "qty": 1,
-                "rate": rate,
-                "description": _get_description(row),
-            }
-        ],
+        "items": items,
+        "sales_team": get_sales_team(row.get("sales_person")),
         "custom_pdc_schedule_row": row.schedule_row,
         "custom_property_booking": row.booking,
-        "custom_property_unit": row.get("unit"),
         "custom_payment_purpose": payment_purpose or row.get("installment_type") or "Installment",
     })
     si.flags.ignore_permissions = True
@@ -147,6 +143,93 @@ def _create_invoice(row, submit=False, payment_purpose=None):
     if submit:
         si.submit()
     return si.name
+
+
+def build_pdc_row_invoice_items(row, taxes_and_charges, oa_item, company, base_description, booking_name):
+    """Build Sales Invoice items (+ tax rows) for one PDC Schedule row.
+    Owners Association Fee always uses the shared OA-FEE item (oa_item) —
+    which unit(s) it's for doesn't change the item, so its existing
+    recorded unit/unit_breakdown is used as-is. Installment lines are
+    different: they must always be the real unit's own Item — a generic
+    placeholder item is never acceptable — so this row's own recorded
+    amount is always split across the booking's units by weight (see
+    get_unit_installment_weights/split_amount_by_unit_weight in
+    utils.company), uniformly, regardless of what's recorded on the row
+    itself. Same rule as (and sharing the exact same helpers with) the
+    Building Status Report, since a recorded unit/unit_breakdown can be
+    incomplete — e.g. a unit added to the booking after its PDC Schedule
+    already existed, whose contribution never got merged into any row.
+    Each line's project/cost center resolves via get_booking_dimensions
+    (unit-level override, else the booking's own default). Which unit an
+    invoice is for is read off Sales Invoice Item's own item_code — no
+    separate header-level field needed. Non-OA lines get an explicit
+    income_account from Misk Real Estate Settings' Income Account Mapping
+    (company + this row's own installment_type) when one is configured; OA
+    lines are left to resolve via the OA-FEE Item's own Item Default
+    instead. Either way, the fallback chain is only skipped when we have a
+    real value — never set the key to a blank/None value.
+    Returns (items, tax_rows)."""
+    from misk_real_estate.real_estate.doctype.property_booking.property_booking import get_booking_dimensions
+    from misk_real_estate.utils.company import (
+        get_income_account, get_unit_installment_weights, split_amount_by_unit_weight,
+    )
+
+    is_oa = row.get("installment_type") == "Owners Association Fee"
+    # OA lines keep income_account unset — that's resolved via the OA-FEE
+    # Item's own Item Default, not this mapping. Everything else (purely
+    # "Installment" at this call site) is looked up once, from the PDC
+    # Schedule row's own type, not any saved invoice header field.
+    income_account = None if is_oa else get_income_account(row.get("installment_type") or "Installment", company)
+
+    if is_oa:
+        raw_breakdown = row.get("unit_breakdown")
+        if isinstance(raw_breakdown, str) and raw_breakdown:
+            contributions = frappe.parse_json(raw_breakdown)
+        else:
+            contributions = raw_breakdown or [{
+                "unit": row.get("unit"),
+                "net_amount": row.get("net_amount"),
+                "tax_amount": row.get("tax_amount"),
+                "amount": row.get("amount"),
+            }]
+    else:
+        weights = get_unit_installment_weights(booking_name)
+        amount_splits = dict(split_amount_by_unit_weight(row.get("amount"), weights))
+        net_splits = dict(split_amount_by_unit_weight(row.get("net_amount"), weights))
+        tax_splits = dict(split_amount_by_unit_weight(row.get("tax_amount"), weights))
+        contributions = [
+            {"unit": u, "amount": amt, "net_amount": net_splits.get(u, 0), "tax_amount": tax_splits.get(u, 0)}
+            for u, amt in amount_splits.items()
+        ] or [{
+            "unit": row.get("unit"),
+            "net_amount": row.get("net_amount"),
+            "tax_amount": row.get("tax_amount"),
+            "amount": row.get("amount"),
+        }]
+
+    multi = len(contributions) > 1
+    items, tax_rows = [], []
+    for idx, c in enumerate(contributions):
+        item_code = oa_item if (is_oa and oa_item) else (c.get("unit") or _get_default_item(company))
+        description = f"{base_description} — {c.get('unit')}" if multi else base_description
+        if taxes_and_charges:
+            rate = _invoice_item_rate(
+                frappe._dict(amount=c.get("amount"), net_amount=c.get("net_amount")), taxes_and_charges
+            )
+        else:
+            if idx == 0:
+                tax_rows = _build_tax_rows_from_item_template(item_code)
+            rate = flt(c.get("net_amount") or c.get("amount")) if tax_rows else flt(c.get("amount"))
+        project, cost_center = get_booking_dimensions(booking_name, c.get("unit"))
+        item = {
+            "item_code": item_code, "qty": 1, "rate": rate, "description": description,
+            "project": project, "cost_center": cost_center,
+        }
+        if income_account:
+            item["income_account"] = income_account
+        items.append(item)
+
+    return items, tax_rows
 
 
 def _build_tax_rows_from_item_template(item_code):

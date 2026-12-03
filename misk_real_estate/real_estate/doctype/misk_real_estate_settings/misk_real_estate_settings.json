@@ -8,7 +8,14 @@
   "down_payment_days",
   "pdc_payment_mode",
   "section_items",
-  "oa_fee_item"
+  "oa_fee_item",
+  "section_invoicing",
+  "auto_create_invoices",
+  "auto_submit_invoices",
+  "section_income_accounts",
+  "income_account_mapping",
+  "section_company",
+  "default_company"
  ],
  "fields": [
   {
@@ -41,6 +48,45 @@
    "label": "Owners Association Fee Item",
    "options": "Item",
    "description": "Item used for the OA Fee line auto-added to Quotations. Must be a non-stock service item."
+  },
+  {
+   "fieldname": "section_invoicing",
+   "fieldtype": "Section Break",
+   "label": "Invoicing"
+  },
+  {
+   "fieldname": "auto_create_invoices",
+   "fieldtype": "Check",
+   "label": "Automatically Create Invoices for Due PDCs",
+   "default": "1"
+  },
+  {
+   "fieldname": "auto_submit_invoices",
+   "fieldtype": "Check",
+   "label": "Auto-submit Automatically Generated Invoices",
+   "default": "0"
+  },
+  {
+   "fieldname": "section_income_accounts",
+   "fieldtype": "Section Break",
+   "label": "Income Account Mapping"
+  },
+  {
+   "fieldname": "income_account_mapping",
+   "fieldtype": "Table",
+   "options": "Income Account Mapping"
+  },
+  {
+   "fieldname": "section_company",
+   "fieldtype": "Section Break",
+   "label": "Multi-Company"
+  },
+  {
+   "fieldname": "default_company",
+   "fieldtype": "Link",
+   "label": "Default Company",
+   "options": "Company",
+   "description": "Used to set Company on Buildings/Units created via the Excel bulk-import (Import Buildings & Units), which runs outside any user session."
   }
  ],
  "issingle": 1,

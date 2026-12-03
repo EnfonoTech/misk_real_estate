@@ -1,5 +1,8 @@
 # apps/misk_real_estate/misk_real_estate/real_estate/doctype/property_booking/property_booking.py
 
+import json
+import re
+
 import frappe
 from frappe import _
 from frappe.model.document import Document
@@ -15,29 +18,47 @@ class PropertyBooking(Document):
         if self.is_new() and not self.taxes_and_charges and self.company and not self.quotation:
             self.taxes_and_charges = _get_default_taxes(self.company)
         self.calculate_payment_schedule()
+        self._fill_unit_dimensions()
         # Default the down payment date to booking date + configured days
         if self.booking_date and not self.down_payment_date:
             settings = frappe.get_cached_doc("Misk Real Estate Settings")
             self.down_payment_date = add_days(getdate(self.booking_date), cint(settings.down_payment_days) or 2)
         self.validate_duplicate_booking()
         self._check_unit_availability()
-        # Generate the installment + OA (+ Down Payment tranche) schedule on first
-        # save (only when at least one unit has a plan set). Booking Amount and
-        # the Down Payment's upfront (first) tranche are handled separately, NOT
-        # in this table. Use "Regenerate PDC Schedule" to rebuild.
+        # Generate the installment + OA schedule on first save (only when at least
+        # one unit has a plan set). Booking Amount and Down Payment are handled
+        # separately, NOT in this table. Use "Regenerate PDC Schedule" to rebuild.
         if self.docstatus == 0 and not self.pdc_schedule \
-                and any(row.payment_plan or row.down_payment_plan for row in self.property_unit):
+                and any(row.payment_plan for row in self.property_unit):
             self.generate_pdc_schedule()
+        self._resync_amounts_for_unit_change()
+        self._resync_unit_breakdown_amounts()
         self._compute_totals()
         self._compute_installment_progress()
         self._set_status()
-        # Enforce the PDC table is complete + balanced from "Submit for Approval" onward
-        # (the doc stays docstatus 0 through the approval pipeline, so before_submit
-        # alone would only catch it at final Confirmation).
-        if self.workflow_state in (
+        # Enforce the PDC table is complete + balanced from "Submit for Approval"
+        # onward (the doc stays docstatus 0 through the approval pipeline, so
+        # before_submit alone would only catch it at final Confirmation). Once
+        # actually submitted, Frappe routes a plain edit through
+        # before_update_after_submit instead — validate() doesn't run at all
+        # for that case, so the equivalent post-submit checks live there.
+        if self.docstatus == 1 or self.workflow_state in (
             "Pending Sales Approval", "Pending Finance Approval", "Pending Management Approval"
         ):
             self._validate_pdc_balanced()
+
+    def before_update_after_submit(self):
+        """Frappe treats editing an allow_on_submit field on an already-submitted
+        document as a distinct 'update_after_submit' action that bypasses
+        validate() entirely — so the PDC Schedule lock/balance checks that
+        matter for a post-submit edit (cheque_no, cheque_date, amount, ...)
+        need their own hook here to actually run."""
+        self._validate_pdc_schedule_not_locked()
+        self._resync_amounts_for_unit_change()
+        self._resync_unit_breakdown_amounts()
+        self._compute_totals()
+        self._compute_installment_progress()
+        self._validate_pdc_balanced()
 
     def _get_unit_row(self):
         """First (primary) unit row — used only where a single representative
@@ -74,24 +95,39 @@ class PropertyBooking(Document):
             )
 
     def _validate_pdc_schedule_not_locked(self):
-        """Once a PDC Entry has been created against this booking's schedule, its
-        rows are already reflected on a physical cheque record — block any further
-        add/remove/edit of the PDC Schedule table from a user save. Backend
-        automation (create_pdc_entries, cheque clearing, etc.) writes via
-        frappe.db.set_value directly, bypassing doc.save(), so it is unaffected
-        by this check."""
+        """The PDC Schedule (cheque_no, cheque_date, type, amount — rows can
+        also be added/removed) stays directly editable on a submitted booking
+        until any of the following applies: (a) a Sales Agreement has been
+        generated from this booking's terms, (b) any row already has a PDC
+        Entry — a physical cheque record already reflects it, or (c) any row
+        has already been invoiced (Sales Invoice) — editing it afterward would
+        drift the schedule out from under an already-posted invoice. Once any
+        applies, block further edits from a user save. Backend automation
+        (create_pdc_entries, auto-invoicing, cheque clearing, etc.) writes via
+        frappe.db.set_value directly, bypassing doc.save(), so it is
+        unaffected by this check."""
         before = self.get_doc_before_save()
-        if not before or not any(r.pdc_entry for r in before.pdc_schedule):
-            return  # no PDC Entries yet — table stays editable post-submit
+        if not before:
+            return
+        has_contract = frappe.db.exists("Sales Agreement", {"property_booking": self.name})
+        has_pdc_entry = any(r.pdc_entry for r in before.pdc_schedule)
+        has_invoice = any(r.sales_invoice for r in before.pdc_schedule)
+        if not (has_contract or has_pdc_entry or has_invoice):
+            return  # nothing has locked it yet — table stays editable post-submit
 
         fields = ("unit", "installment_type", "cheque_date", "net_amount",
                   "tax_amount", "amount", "cheque_no", "status")
         before_snapshot = [{f: r.get(f) for f in fields} for r in before.pdc_schedule]
         current_snapshot = [{f: r.get(f) for f in fields} for r in self.pdc_schedule]
         if before_snapshot != current_snapshot:
+            if has_contract:
+                reason = _("a Sales Agreement has already been generated for it")
+            elif has_pdc_entry:
+                reason = _("PDC Entries have already been created against it")
+            else:
+                reason = _("one or more rows have already been invoiced")
             frappe.throw(
-                _("PDC Schedule cannot be edited — PDC Entries have already been "
-                  "created against it."),
+                _("PDC Schedule cannot be edited — {0}.").format(reason),
                 title=_("PDC Schedule Locked"),
             )
 
@@ -110,9 +146,12 @@ class PropertyBooking(Document):
         return all(flt(inv.outstanding_amount) <= 0.01 for inv in invoices)
 
     def _installment_received(self):
-        """True once any Installment PDC schedule row has cleared."""
+        """True once any Installment PDC schedule row has cleared — including a
+        PARTIALLY cleared one: real money did arrive against it, so the booking
+        has genuinely moved into "Installments in Progress" even though that
+        cheque isn't settled in full yet (see PDC Entry.record_partial_clearance)."""
         return any(
-            r.installment_type == "Installment" and r.status == "Cleared"
+            r.installment_type == "Installment" and r.status in ("Cleared", "Partially Cleared")
             for r in (self.pdc_schedule or [])
         )
 
@@ -138,7 +177,7 @@ class PropertyBooking(Document):
     def before_submit(self):
         self.validate_required_fields()
         # Generate if somehow still empty and a plan exists (e.g. created programmatically)
-        if not self.pdc_schedule and any(row.payment_plan or row.down_payment_plan for row in self.property_unit):
+        if not self.pdc_schedule and any(row.payment_plan for row in self.property_unit):
             self.generate_pdc_schedule()
         # Hard block — cheque numbers present and the PDC table balanced
         self._validate_pdc_balanced()
@@ -153,24 +192,43 @@ class PropertyBooking(Document):
     def on_submit(self):
         for row in self.property_unit:
             self._set_unit_status("Booked", unit=row.unit)
-        self._create_advance_invoices()
-        if self.invoice_generation == "All at Once":
-            self._generate_all_invoices_now()
+        settings = frappe.get_cached_doc("Misk Real Estate Settings")
+        if bool(getattr(settings, "auto_create_invoices", 1)):
+            self._create_advance_invoices()
+            if self.invoice_generation == "All at Once":
+                self._generate_all_invoices_now()
+            else:
+                self._create_due_installment_invoices()
         if self.quotation:
             self._update_quotation_status()
         update_booking_payment_status(self.name)
 
+    def _create_due_installment_invoices(self):
+        """Monthly mode normally waits for the daily cron (auto_invoice.py) to
+        invoice each Installment/OA row on its own due date. For a backdated
+        booking whose schedule already starts in the past, that would leave
+        already-due rows uninvoiced until the next cron run — so invoice them
+        immediately on submit instead. Rows due in the future are untouched."""
+        settings = frappe.get_cached_doc("Misk Real Estate Settings")
+        auto_submit = bool(getattr(settings, "auto_submit_invoices", 0))
+        created = _create_invoices_for_due_rows(self, submit=auto_submit)
+        if created:
+            frappe.msgprint(
+                _("{0} installment invoice(s) created for already-due cheques.").format(len(created)),
+                alert=True,
+            )
+
     def _create_advance_invoices(self):
-        """Auto-create (as Draft) ONE combined Booking Amount invoice and ONE
-        combined Down Payment invoice — each with one line per unit that owes
-        that purpose — as soon as the booking is Confirmed. When a unit has a
-        Down Payment Plan with more than one tranche, only the first tranche is
-        billed here; the rest are scheduled in the PDC Schedule. Finance reviews
-        and submits the invoices manually — same as the existing advance-payment
-        buttons, just triggered automatically instead of by hand."""
+        """Auto-create ONE combined Booking Amount invoice and ONE combined
+        Down Payment invoice — each with one line per unit that owes that
+        purpose — as soon as the booking is Confirmed. Left as Draft for
+        Finance to review and submit, unless "Auto-submit Automatically
+        Generated Invoices" is on in Misk Real Estate Settings."""
+        settings = frappe.get_cached_doc("Misk Real Estate Settings")
+        auto_submit = bool(getattr(settings, "auto_submit_invoices", 0))
         created = []
         for purpose in ("Booking Amount", "Down Payment"):
-            si_name = _ensure_advance_invoice(self, purpose, throw_if_zero=False)
+            si_name = _ensure_advance_invoice(self, purpose, throw_if_zero=False, submit=auto_submit)
             if si_name:
                 created.append((purpose, si_name))
         if created:
@@ -184,8 +242,30 @@ class PropertyBooking(Document):
                 indicator="green",
             )
 
-    def on_cancel(self):
+    def before_cancel(self):
+        self._validate_not_contracted()
+        # Set here, not on_cancel — on_cancel fires after the docstatus=2 row
+        # is already written to the DB, so a plain self.status assignment
+        # there is silently lost (confirmed live: cancelled bookings were
+        # stuck showing their pre-cancel status forever).
         self.status = "Cancelled"
+
+    def _validate_not_contracted(self):
+        """A submitted Sales Agreement is an issued (Generated/Signed/Registered)
+        contract — cancelling the booking would release its unit(s) and PDC
+        entries out from under it. A Draft or already-cancelled agreement
+        doesn't block this."""
+        contracted = frappe.db.exists(
+            "Sales Agreement", {"property_booking": self.name, "docstatus": 1}
+        )
+        if contracted:
+            frappe.throw(
+                _("Cannot cancel {0} — a Sales Agreement ({1}) has already been generated for it.").format(
+                    self.name, contracted
+                )
+            )
+
+    def on_cancel(self):
         self._cancel_pdc_entries()
         for row in self.property_unit:
             self._set_unit_status("Available", unit=row.unit)
@@ -325,6 +405,39 @@ class PropertyBooking(Document):
         for row in self.property_unit:
             self._calculate_unit_payment_schedule(row)
 
+    def _fill_unit_dimensions(self):
+        """Keep each unit row's Project/Cost Center in sync with its
+        Building (Item Group) — same "lives on the Building" convention as
+        company (see resolve_unit_company). Corrects a mismatch, not just a
+        blank — e.g. a row's Building was changed after Project/Cost Center
+        had already been filled for a different building, leaving the OLD
+        building's values behind (confirmed live in production). A no-op
+        whenever the Building itself has no project/cost_center configured
+        (get_building_dimensions returns blank) — an existing value is never
+        cleared based on nothing. Also syncs the booking header's own
+        project/cost_center from the same source, but only when every unit
+        resolves to the SAME building (a booking spanning several buildings
+        has no single correct header value, so it's left as-is)."""
+        from misk_real_estate.utils.company import get_building_dimensions
+
+        buildings = set()
+        for row in self.property_unit:
+            if not row.building:
+                continue
+            buildings.add(row.building)
+            project, cost_center = get_building_dimensions(row.building)
+            if project and row.project != project:
+                row.project = project
+            if cost_center and row.cost_center != cost_center:
+                row.cost_center = cost_center
+
+        if len(buildings) == 1:
+            project, cost_center = get_building_dimensions(buildings.pop())
+            if project and self.project != project:
+                self.project = project
+            if cost_center and self.cost_center != cost_center:
+                self.cost_center = cost_center
+
     def _calculate_unit_payment_schedule(self, row):
         unit_price = flt(row.unit_price)
         booking_amount = flt(row.booking_amount)
@@ -374,21 +487,70 @@ class PropertyBooking(Document):
 
     def generate_pdc_schedule(self):
         """
-        Populate pdc_schedule child table with Installment + OA Fee rows for
-        every unit, each row tagged with the unit it belongs to. Booking Amount
-        and Down Payment are collected separately (cash / bank / cheque) via
-        their own Sales Invoices — they are NOT part of this table.
-        No GL, no Payment Entry — only the plan (B7 requirement).
+        Populate pdc_schedule child table with Installment + OA Fee rows.
+        Every unit's contributions are first computed independently, then
+        merged by (type, due date) — units due on the same date combine into
+        ONE row (one physical cheque for the total) via _combined_pdc_row;
+        a date with only one contributing unit keeps today's single-unit row
+        shape exactly. Booking Amount and Down Payment are collected
+        separately (cash / bank / cheque) via their own Sales Invoices — they
+        are NOT part of this table. No GL, no Payment Entry — only the plan
+        (B7 requirement).
+
+        Honors First Installment Date / Cheque No Prefix if already set on
+        the doc at generation time (see _collect_unit_pdc_contributions and
+        _apply_cheque_prefix) — needed because their own JS handlers only
+        rewrite rows that already exist in the grid; on a brand-new booking
+        the table is still empty client-side until this function creates it
+        on first save, so a value typed into either field beforehand would
+        otherwise never be applied.
         """
         booking_date = getdate(self.booking_date)
-        seq = 1
         settings = frappe.get_cached_doc("Misk Real Estate Settings")
         dp_days = cint(settings.down_payment_days) or 2
+        first_installment_date = getdate(self.first_installment_date) if self.first_installment_date else None
 
+        buckets = {}  # (installment_type, cheque_date) -> [pdc_row dict, ...]
         for row in self.property_unit:
-            seq = self._generate_unit_pdc_rows(row, booking_date, dp_days, seq)
+            self._collect_unit_pdc_contributions(row, booking_date, dp_days, buckets, first_installment_date)
 
-    def _generate_unit_pdc_rows(self, row, booking_date, dp_days, seq):
+        seq = 1
+        for key in sorted(buckets, key=lambda k: (k[1], k[0])):
+            self.append("pdc_schedule", self._combined_pdc_row(seq, key[0], key[1], buckets[key]))
+            seq += 1
+
+        self._apply_cheque_prefix()
+
+    def _apply_cheque_prefix(self):
+        """Mirrors property_booking.js's own cheque_prefix handler exactly —
+        needed here for the same reason as first_installment_date above.
+        Numbers every is_pdc row in order: a prefix ending in digits
+        increments those digits (zero-padded to the same width); anything
+        else is repeated as-is on every row. A no-op when cheque_prefix is
+        blank, leaving the usual empty cheque_no default untouched."""
+        raw = (self.cheque_prefix or "").strip()
+        if not raw:
+            return
+        match = re.match(r"^(.*?)(\d+)$", raw)
+        i = 0
+        for row in self.pdc_schedule:
+            if not row.get("is_pdc"):
+                continue
+            if match:
+                prefix_part, num_part = match.group(1), match.group(2)
+                row.cheque_no = prefix_part + str(int(num_part) + i).zfill(len(num_part))
+            else:
+                row.cheque_no = raw
+            i += 1
+
+    def _collect_unit_pdc_contributions(self, row, booking_date, dp_days, buckets, first_installment_date=None):
+        """Compute one unit's Installment + OA Fee amounts (same math as
+        before) and stash each as a pdc_row dict into `buckets`, keyed by
+        (installment_type, cheque_date) — generate_pdc_schedule merges same-key
+        entries across units into a single combined row. first_installment_date,
+        when set, anchors installment row 1 on that exact date (matching the
+        first_installment_date JS handler's own add_months(base, i) convention)
+        instead of the default booking_date + 1 month."""
         plan_doc = frappe.db.get_value(
             "Payment Plan", row.payment_plan,
             ["number_of_installments", "is_full_payment"], as_dict=True
@@ -407,8 +569,11 @@ class PropertyBooking(Document):
 
             running = 0.0
             for i in range(1, n + 1):
-                inst_date = add_months(booking_date, i)
-                pdc_row = self._pdc_row(seq, "Installment", inst_date, flt(row.monthly_installment), unit=row.unit)
+                if first_installment_date:
+                    inst_date = add_months(first_installment_date, i - 1)
+                else:
+                    inst_date = add_months(booking_date, i)
+                pdc_row = self._pdc_row(0, "Installment", inst_date, flt(row.monthly_installment), unit=row.unit)
                 if i == n:
                     total = round(inst_target - running, 3)
                     rate = (flt(pdc_row["tax_amount"]) / flt(pdc_row["net_amount"]) * 100) if flt(pdc_row["net_amount"]) else 0
@@ -417,69 +582,111 @@ class PropertyBooking(Document):
                     pdc_row["net_amount"] = net
                     pdc_row["tax_amount"] = round(total - net, 3)
                 running = round(running + flt(pdc_row["amount"]), 3)
-                self.append("pdc_schedule", pdc_row)
-                seq += 1
-            oa_date = add_months(booking_date, n)
+                buckets.setdefault(("Installment", inst_date), []).append(pdc_row)
+            oa_date = add_months(first_installment_date, n - 1) if first_installment_date else add_months(booking_date, n)
         else:
             oa_date = add_days(booking_date, dp_days)
-
-        seq = self._generate_down_payment_tranche_rows(row, booking_date, dp_days, seq)
 
         # Owners Association Fee row — use OA item's tax rate
         if flt(row.owners_association_fee) > 0:
             oa_bd = self._get_oa_tax_breakdown(flt(row.owners_association_fee))
-            self.append("pdc_schedule", self._pdc_row(
-                seq, "Owners Association Fee", oa_date, flt(row.owners_association_fee),
+            oa_row = self._pdc_row(
+                0, "Owners Association Fee", oa_date, flt(row.owners_association_fee),
                 breakdown=oa_bd, unit=row.unit,
-            ))
-            seq += 1
-        return seq
+            )
+            buckets.setdefault(("Owners Association Fee", oa_date), []).append(oa_row)
 
-    def _generate_down_payment_tranche_rows(self, row, booking_date, dp_days, seq):
-        """Down Payment Plan tranches 2..N — the 1st tranche is billed immediately
-        in the combined Down Payment invoice on submit (see _ensure_advance_invoice),
-        so only the remaining tranches land here, due monthly from the Down
-        Payment Date. No-op when no plan is set (or the plan is a single
-        tranche) — the full amount is then invoiced upfront, same as before."""
-        n = self._down_payment_tranche_count(row)
-        if n <= 1 or not flt(row.down_payment_amount):
-            return seq
+    def _combined_pdc_row(self, seq, installment_type, cheque_date, contributions):
+        """Merge 1+ per-unit pdc_row dicts due on the same (type, date) into
+        one row. A single contributor keeps today's row shape exactly (unit
+        set, no breakdown) — every single-unit booking is unaffected. 2+
+        contributors combine into one row — one physical cheque for the total
+        — with `unit` left blank and `unit_breakdown` holding each unit's
+        share, used later to build one invoice line per unit."""
+        if len(contributions) == 1:
+            row = contributions[0]
+            row["sequence_no"] = seq
+            return row
+        return {
+            "sequence_no": seq,
+            "unit": "",
+            "installment_type": installment_type,
+            "is_pdc": 1,
+            "cheque_date": cheque_date,
+            "net_amount": round(sum(flt(c["net_amount"]) for c in contributions), 3),
+            "tax_amount": round(sum(flt(c["tax_amount"]) for c in contributions), 3),
+            "amount": round(sum(flt(c["amount"]) for c in contributions), 3),
+            "cheque_no": "",
+            "status": "Pending",
+            "unit_breakdown": json.dumps([
+                {"unit": c["unit"], "net_amount": c["net_amount"], "tax_amount": c["tax_amount"], "amount": c["amount"]}
+                for c in contributions
+            ]),
+        }
 
-        dp_date = getdate(self.down_payment_date) if self.down_payment_date else add_days(booking_date, dp_days)
-        _x, _y, dp_total = self._get_unit_tax_breakdown(flt(row.down_payment_amount), row.unit)
-        tranche_base = round(flt(row.down_payment_amount) / n, 3)
+    def _resync_amounts_for_unit_change(self):
+        """A single-unit row's Unit can be edited directly in the grid — keep
+        the row's Amount (the physical cheque's face value) unchanged but
+        re-derive Net/Tax from the NEW unit's own tax rate, the same
+        total-to-net convention the client already uses when Amount itself is
+        edited (property_booking.js's `amount` handler). A combined row (its
+        unit_breakdown already covers several units) has no single unit to
+        reassign — block that edit outright rather than silently drop the
+        per-unit split."""
+        before = self.get_doc_before_save()
+        if not before:
+            return
+        before_by_name = {r.name: r for r in before.pdc_schedule}
+        valid_units = {r.unit for r in self.property_unit if r.unit}
+        for row in self.pdc_schedule:
+            prev = before_by_name.get(row.name)
+            if not prev or prev.unit == row.unit:
+                continue
+            if row.get("unit_breakdown"):
+                frappe.throw(
+                    _("Row {0}: Unit can't be set directly — this row already "
+                      "covers multiple units.").format(row.idx)
+                )
+            if row.unit and row.unit not in valid_units:
+                frappe.throw(
+                    _("Row {0}: {1} is not one of this booking's units.").format(row.idx, row.unit)
+                )
+            rate = get_tax_rate_from_template(self.taxes_and_charges or "", row.unit)
+            amount = flt(row.amount)
+            if rate:
+                net = round(amount / (1 + rate / 100), 3)
+                tax = round(amount - net, 3)
+            else:
+                net, tax = amount, 0.0
+            row.net_amount = net
+            row.tax_amount = tax
 
-        running = round(dp_total / n, 3)  # tranche 1 already invoiced upfront — not appended here
-        for i in range(2, n + 1):
-            tranche_date = add_months(dp_date, i - 1)
-            pdc_row = self._pdc_row(seq, "Down Payment", tranche_date, tranche_base, unit=row.unit)
-            if i == n:
-                total = round(dp_total - running, 3)
-                rate = (flt(pdc_row["tax_amount"]) / flt(pdc_row["net_amount"]) * 100) if flt(pdc_row["net_amount"]) else 0
-                net = round(total / (1 + rate / 100), 3) if rate else total
-                pdc_row["amount"] = total
-                pdc_row["net_amount"] = net
-                pdc_row["tax_amount"] = round(total - net, 3)
-            running = round(running + flt(pdc_row["amount"]), 3)
-            self.append("pdc_schedule", pdc_row)
-            seq += 1
-        return seq
-
-    def _down_payment_tranche_count(self, row):
-        """Number of tranches the Down Payment is split into (1 = paid in full,
-        upfront — the default when no Down Payment Plan is set on the unit row)."""
-        if not row.down_payment_plan:
-            return 1
-        return cint(frappe.db.get_value("Down Payment Plan", row.down_payment_plan, "number_of_tranches")) or 1
-
-    def _down_payment_upfront_total(self, row):
-        """Tax-inclusive amount of the Down Payment invoiced immediately on
-        submit — the full amount when no plan (or a 1-tranche plan) is set on
-        the unit row, else just the first tranche (the rest are scheduled as
-        rows in the PDC Schedule via _generate_down_payment_tranche_rows)."""
-        _n, _t, dp_total = self._get_unit_tax_breakdown(flt(row.down_payment_amount), row.unit)
-        n = self._down_payment_tranche_count(row)
-        return round(dp_total / n, 3) if n > 1 else dp_total
+    def _resync_unit_breakdown_amounts(self):
+        """A combined row's Amount can be edited directly in the grid, but its
+        unit_breakdown (the per-unit split used to build one invoice line per
+        unit) doesn't move with it on its own — rescale each unit's share
+        proportionally so the split still sums to the new total. A no-op when
+        the amount hasn't changed (ratio 1) or the row isn't combined."""
+        for row in self.pdc_schedule:
+            raw = row.get("unit_breakdown")
+            contributions = frappe.parse_json(raw) if isinstance(raw, str) and raw else (raw or [])
+            if len(contributions) < 2:
+                continue
+            old_total = round(sum(flt(c.get("amount")) for c in contributions), 3)
+            new_total = flt(row.amount)
+            if not old_total or abs(new_total - old_total) < 0.001:
+                continue
+            ratio = new_total / old_total
+            running = 0.0
+            for i, c in enumerate(contributions):
+                if i == len(contributions) - 1:
+                    c["amount"] = round(new_total - running, 3)
+                else:
+                    c["amount"] = round(flt(c.get("amount")) * ratio, 3)
+                    running = round(running + c["amount"], 3)
+                c["net_amount"] = round(flt(c.get("net_amount")) * ratio, 3)
+                c["tax_amount"] = round(flt(c.get("tax_amount")) * ratio, 3)
+            row.unit_breakdown = json.dumps(contributions)
 
     def _compute_totals(self):
         """Compute booking-wide totals (summed across every unit row) and the
@@ -519,13 +726,10 @@ class PropertyBooking(Document):
             tax_amount += unit_tax + oa_tax
             total_after_tax += unit_total + oa_total
 
-            # Booking Amount is always collected outside the table (incl. tax).
-            # Down Payment is outside the table only up to its upfront (first
-            # tranche) portion — remaining tranches (if a Down Payment Plan
-            # with >1 tranches is set) are scheduled inside the table instead.
+            # Booking Amount and Down Payment are collected outside the table (incl. tax)
             _n, _t, booking_total = self._get_unit_tax_breakdown(booking_amount, row.unit)
-            dp_upfront_total = self._down_payment_upfront_total(row)
-            expected_table_total += (unit_total + oa_total) - booking_total - dp_upfront_total
+            _n, _t, dp_total = self._get_unit_tax_breakdown(dp_amount, row.unit)
+            expected_table_total += (unit_total + oa_total) - booking_total - dp_total
 
         self.total_unit_price = round(total_unit_price, 3)
         self.total_amount = round(total_unit_price + total_oa_fee, 3)  # pre-tax subtotal
@@ -789,6 +993,26 @@ def _units_for_bookings(booking_names):
     return out
 
 
+def get_booking_dimensions(booking_name, unit=None):
+    """(project, cost_center) for a booking, optionally scoped to one unit —
+    the unit's own Property Booking Unit row wins when set, else the booking
+    header's value. unit=None (or blank, e.g. a combined PDC row's blank unit)
+    resolves to the booking-level value only."""
+    header = frappe.db.get_value(
+        "Property Booking", booking_name, ["project", "cost_center"], as_dict=True
+    ) or {}
+    project, cost_center = header.get("project"), header.get("cost_center")
+    if unit:
+        row = frappe.db.get_value(
+            "Property Booking Unit", {"parent": booking_name, "unit": unit},
+            ["project", "cost_center"], as_dict=True,
+        )
+        if row:
+            project = row.get("project") or project
+            cost_center = row.get("cost_center") or cost_center
+    return project, cost_center
+
+
 # ── Advance Payments (Booking Amount & Down Payment) ───────────────────────────
 
 def update_booking_payment_status(booking_name):
@@ -804,8 +1028,11 @@ def update_booking_payment_status(booking_name):
     rows = frappe.get_all(
         "PDC Schedule", filters={"parent": booking_name}, fields=["status", "installment_type"]
     )
+    # "Partially Cleared" counts as received here for the same reason as
+    # _installment_received() — money arrived, just not the whole cheque.
     installment_received = any(
-        r.status == "Cleared" and r.installment_type == "Installment" for r in rows
+        r.status in ("Cleared", "Partially Cleared") and r.installment_type == "Installment"
+        for r in rows
     )
 
     # Payment status — milestones take precedence; never override a terminal state
@@ -822,6 +1049,8 @@ def update_booking_payment_status(booking_name):
             updates["status"] = "Draft"
 
     # Installment progress (percent)
+    # Progress counts only fully-cleared rows — a partially cleared cheque
+    # still owes a balance, so it isn't a completed installment yet.
     active = [r for r in rows if r.status != "Cancelled"]
     if active:
         cleared = len([r for r in active if r.status == "Cleared"])
@@ -835,6 +1064,37 @@ def on_sales_invoice_change(doc, method=None):
     booking = doc.get("custom_property_booking")
     if booking:
         update_booking_payment_status(booking)
+
+
+def on_sales_invoice_trash(doc, method=None):
+    """doc_event hook (on_trash — runs before Frappe's own link-integrity
+    check, same as PDC Entry's on_trash) — clear every reference to this
+    invoice first: PDC Schedule.sales_invoice (Property Booking, and Sales
+    Agreement, which shares the same child doctype) and PDC Allocation.
+    sales_invoice (PDC Entry). Lets the standard Desk delete work without a
+    separate action, mirroring PDC Entry's fix.
+
+    Note: this alone isn't enough to delete a *submitted* invoice — Frappe
+    also runs the same link check during cancel (see on_sales_invoice_cancel
+    below), and once cancelled, ERPNext's own Payment Ledger Entry can still
+    block a plain delete via a dynamic link. That one is core accounting
+    history, not something we own — the real fix is enabling Accounts
+    Settings' "Delete Linked Ledger Entries" (AccountsController.on_trash
+    then removes it itself before the check runs); frappe.delete_doc(...,
+    force=True) is only a fallback if that setting is off."""
+    frappe.db.set_value("PDC Schedule", {"sales_invoice": doc.name}, "sales_invoice", "")
+    frappe.db.set_value("PDC Allocation", {"sales_invoice": doc.name}, "sales_invoice", "")
+
+
+def on_sales_invoice_cancel(doc, method=None):
+    """doc_event hook (on_cancel) — cancelling a submitted Sales Invoice runs
+    its own copy of the same link-integrity check (separate from, and
+    before, delete's own check on_trash protects against). Our
+    PDC Schedule.sales_invoice reference shouldn't block a routine cancel —
+    that's a normal, common ERPNext operation — so skip that check for this
+    cancel the same way backend automation already bypasses doc.save()
+    elsewhere in this app."""
+    doc.flags.ignore_links = True
 
 
 def on_payment_entry_change(doc, method=None):
@@ -852,12 +1112,13 @@ def on_payment_entry_change(doc, method=None):
         update_booking_payment_status(b)
 
 
-def _ensure_advance_invoice(booking, purpose, throw_if_zero=True):
-    """Create (as Draft) and return ONE combined Sales Invoice — one line per
-    unit — covering every unit's Booking Amount or Down Payment on this
-    booking. When a unit has a Down Payment Plan with more than one tranche,
-    only the first tranche is billed here (the rest are scheduled as rows in
-    the PDC Schedule — see _generate_down_payment_tranche_rows).
+def _ensure_advance_invoice(booking, purpose, throw_if_zero=True, submit=False):
+    """Create and return ONE combined Sales Invoice — one line per unit —
+    covering every unit's Booking Amount or Down Payment on this booking.
+    Left as Draft unless submit=True (only passed by the on-submit
+    auto-creation, and only when "Auto-submit Automatically Generated
+    Invoices" is on in Misk Real Estate Settings — the manual "Booking
+    Amount/Down Payment Invoice" buttons always leave it Draft for review).
     If a combined invoice already exists (draft or submitted) for this
     purpose, return it instead. Returns None (instead of throwing) when
     nothing is owed and throw_if_zero is False — used by the on-submit
@@ -883,6 +1144,7 @@ def _ensure_advance_invoice(booking, purpose, throw_if_zero=True):
     from misk_real_estate.pdc_management.cron.auto_invoice import (
         _invoice_item_rate, _build_tax_rows_from_item_template,
     )
+    from misk_real_estate.utils.company import get_income_account, get_sales_team
 
     company = booking.company or frappe.defaults.get_user_default("company") or "Misk Real Estate"
     if purpose == "Booking Amount":
@@ -890,16 +1152,14 @@ def _ensure_advance_invoice(booking, purpose, throw_if_zero=True):
     else:
         invoice_date = booking.down_payment_date or booking.booking_date or today()
     taxes_and_charges = booking.taxes_and_charges or ""
+    # purpose here is this function's own parameter — a local value, never a
+    # saved invoice's own custom_payment_purpose read back.
+    income_account = get_income_account(purpose, company)
 
     items = []
     tax_rows = []
     for idx, row in enumerate(rows_owing):
-        if purpose == "Down Payment":
-            n = booking._down_payment_tranche_count(row)
-            net_full, _tax, total_full = booking._get_unit_tax_breakdown(flt(row.down_payment_amount), row.unit)
-            net, total = (round(net_full / n, 3), round(total_full / n, 3)) if n > 1 else (net_full, total_full)
-        else:
-            net, _tax, total = booking._get_unit_tax_breakdown(flt(row.get(field)), row.unit)
+        net, _tax, total = booking._get_unit_tax_breakdown(flt(row.get(field)), row.unit)
 
         if taxes_and_charges:
             rate = _invoice_item_rate(frappe._dict(amount=total, net_amount=net), taxes_and_charges)
@@ -907,29 +1167,38 @@ def _ensure_advance_invoice(booking, purpose, throw_if_zero=True):
             if idx == 0:
                 tax_rows = _build_tax_rows_from_item_template(row.unit)
             rate = net if tax_rows else total
-        items.append({
+        item = {
             "item_code": row.unit,
             "qty": 1,
             "rate": rate,
             "description": f"{purpose} — {row.unit}",
-        })
+            "project": row.project or booking.project,
+            "cost_center": row.cost_center or booking.cost_center,
+        }
+        if income_account:
+            item["income_account"] = income_account
+        items.append(item)
 
     si = frappe.get_doc({
         "doctype": "Sales Invoice",
         "customer": booking.customer,
         "company": company,
+        "project": booking.project,
+        "cost_center": booking.cost_center,
         "posting_date": invoice_date,
         "set_posting_time": 1,
         "due_date": invoice_date,
         "taxes_and_charges": taxes_and_charges,
         "taxes": tax_rows,
         "items": items,
+        "sales_team": get_sales_team(booking.sales_person),
         "custom_property_booking": booking.name,
-        "custom_property_unit": rows_owing[0].unit if len(rows_owing) == 1 else "",
         "custom_payment_purpose": purpose,
     })
     si.flags.ignore_permissions = True
     si.insert()
+    if submit:
+        si.submit()
     return si.name
 
 
@@ -1053,66 +1322,42 @@ def trigger_invoice_generation(booking_name):
     return True
 
 
-@frappe.whitelist()
-def update_pdc_schedule(booking_name, rows):
-    """Apply edits from the "Allow Edit" dialog to existing PDC Schedule rows
-    on a submitted booking. Writes each row via frappe.db.set_value — same
-    pattern as create_pdc_entries / cheque clearing — since editing a
-    submitted child table's values through doc.save() would require every
-    touched child field to carry allow_on_submit individually. Blocked
-    entirely once any row already has a PDC Entry (rows are then locked for
-    good; see _validate_pdc_schedule_not_locked, the doc.save() backstop)."""
-    frappe.has_permission("Property Booking", "write", throw=True)
-    if isinstance(rows, str):
-        rows = frappe.parse_json(rows)
+def _create_pdc_entries_for_booking(booking):
+    """Create a PDC Entry for every Pending schedule row on this (already-loaded,
+    submitted) booking that doesn't have one yet. Pure — no commit/msgprint, so
+    both the single-booking and bulk entry points can share it."""
+    building_by_unit = {row.unit: row.building for row in booking.property_unit}
+    company = booking.company or frappe.defaults.get_user_default("company") or "Misk Real Estate"
+    settings = frappe.get_cached_doc("Misk Real Estate Settings")
 
-    booking = frappe.get_doc("Property Booking", booking_name)
-    if booking.docstatus != 1:
-        frappe.throw(_("Booking must be submitted."))
-    if any(r.pdc_entry for r in booking.pdc_schedule):
-        frappe.throw(
-            _("PDC Schedule cannot be edited — PDC Entries have already been "
-              "created against it."),
-            title=_("PDC Schedule Locked"),
-        )
-
-    rows_by_name = {r.name: r for r in booking.pdc_schedule}
-    for row in rows:
-        pdc_row = rows_by_name.get(row.get("row_name"))
-        if not pdc_row:
-            continue
-
-        cheque_no = (row.get("cheque_no") or "").strip()
-        if pdc_row.get("is_pdc") and not cheque_no:
-            frappe.throw(_("Row for unit {0}: Cheque No is required.").format(pdc_row.unit))
-
-        amount = flt(row.get("amount"))
-        rate = get_tax_rate_from_template(booking.taxes_and_charges or "", pdc_row.unit)
-        if rate:
-            net = round(amount / (1 + rate / 100), 3)
-            tax = round(amount - net, 3)
-        else:
-            net, tax = amount, 0.0
-
-        frappe.db.set_value("PDC Schedule", pdc_row.name, {
-            "installment_type": row.get("installment_type"),
-            "cheque_date": row.get("cheque_date"),
-            "cheque_no": cheque_no,
-            "amount": amount,
-            "net_amount": net,
-            "tax_amount": tax,
-        }, update_modified=False)
-
-    booking = frappe.get_doc("Property Booking", booking_name)
-    booking._compute_totals()
-    booking._compute_installment_progress()
-    frappe.db.set_value("Property Booking", booking_name, {
-        "table_total": booking.table_total,
-        "table_difference": booking.table_difference,
-        "expected_table_total": booking.expected_table_total,
-        "installment_progress": booking.installment_progress,
-    }, update_modified=False)
-    frappe.db.commit()
+    created = []
+    for pdc_row in booking.pdc_schedule:
+        if pdc_row.pdc_entry:
+            continue  # already has an entry
+        if not pdc_row.get("is_pdc"):
+            continue  # non-PDC row — no cheque entry needed
+        entry = frappe.get_doc({
+            "doctype": "PDC Entry",
+            "cheque_no": pdc_row.cheque_no or f"TBC-{pdc_row.sequence_no}",
+            "cheque_date": pdc_row.cheque_date,
+            "mode_of_payment": getattr(settings, "pdc_payment_mode", None) or "",
+            "customer": booking.customer,
+            "customer_bank_account": booking.customer_bank_account or "",
+            "company": company,
+            "status": "Pending",
+            "allocations": [{
+                "property_booking": booking.name,
+                "purpose": pdc_row.installment_type or "Installment",
+                "building": building_by_unit.get(pdc_row.unit, ""),
+                "unit": pdc_row.unit,
+                "sales_invoice": pdc_row.sales_invoice or "",
+                "allocated_amount": pdc_row.amount,
+            }],
+        })
+        entry.insert(ignore_permissions=True)
+        frappe.db.set_value("PDC Schedule", pdc_row.name, "pdc_entry", entry.name)
+        created.append(entry.name)
+    return created
 
 
 @frappe.whitelist()
@@ -1127,37 +1372,8 @@ def create_pdc_entries(booking_name):
     booking = frappe.get_doc("Property Booking", booking_name)
     if booking.docstatus != 1:
         frappe.throw(_("Booking must be submitted before creating PDC Entries."))
-    building_by_unit = {row.unit: row.building for row in booking.property_unit}
 
-    company = booking.company or frappe.defaults.get_user_default("company") or "Misk Real Estate"
-    created = []
-    for pdc_row in booking.pdc_schedule:
-        if pdc_row.pdc_entry:
-            continue  # already has an entry
-        if not pdc_row.get("is_pdc"):
-            continue  # non-PDC row — no cheque entry needed
-        settings = frappe.get_cached_doc("Misk Real Estate Settings")
-        entry = frappe.get_doc({
-            "doctype": "PDC Entry",
-            "cheque_no": pdc_row.cheque_no or f"TBC-{pdc_row.sequence_no}",
-            "cheque_date": pdc_row.cheque_date,
-            "mode_of_payment": getattr(settings, "pdc_payment_mode", None) or "",
-            "customer": booking.customer,
-            "customer_bank_account": booking.customer_bank_account or "",
-            "company": company,
-            "status": "Pending",
-            "allocations": [{
-                "property_booking": booking_name,
-                "purpose": pdc_row.installment_type or "Installment",
-                "building": building_by_unit.get(pdc_row.unit, ""),
-                "unit": pdc_row.unit,
-                "sales_invoice": pdc_row.sales_invoice or "",
-                "allocated_amount": pdc_row.amount,
-            }],
-        })
-        entry.insert(ignore_permissions=True)
-        frappe.db.set_value("PDC Schedule", pdc_row.name, "pdc_entry", entry.name)
-        created.append(entry.name)
+    created = _create_pdc_entries_for_booking(booking)
 
     frappe.db.commit()
     frappe.msgprint(
@@ -1165,6 +1381,33 @@ def create_pdc_entries(booking_name):
         alert=True,
     )
     return created
+
+
+@frappe.whitelist()
+def bulk_create_pdc_entries(names):
+    """List-view bulk action: create PDC Entries for every selected, submitted
+    Property Booking. Each booking is isolated behind a savepoint so one bad
+    booking (e.g. still Draft) doesn't abort the whole batch.
+    Returns {"ok": [{"name", "created"}], "failed": [{"name", "error"}]}."""
+    frappe.has_permission("Property Booking", "write", throw=True)
+    names = frappe.parse_json(names) if isinstance(names, str) else names
+
+    ok, failed = [], []
+    for name in names or []:
+        savepoint = f"bulk_pdc_{len(ok) + len(failed)}"
+        frappe.db.savepoint(savepoint)
+        try:
+            booking = frappe.get_doc("Property Booking", name)
+            if booking.docstatus != 1:
+                frappe.throw(_("Booking must be submitted before creating PDC Entries."))
+            created = _create_pdc_entries_for_booking(booking)
+            ok.append({"name": name, "created": len(created)})
+        except Exception as e:
+            frappe.db.rollback(save_point=savepoint)
+            failed.append({"name": name, "error": str(e)})
+
+    frappe.db.commit()
+    return {"ok": ok, "failed": failed}
 
 
 def generate_invoices_for_booking(booking_name):
@@ -1178,6 +1421,10 @@ def generate_invoices_for_booking(booking_name):
     company = booking.company or frappe.defaults.get_user_default("company") or "Misk Real Estate"
     settings = frappe.get_cached_doc("Misk Real Estate Settings")
     oa_item = getattr(settings, "oa_fee_item", None)
+    auto_submit = bool(getattr(settings, "auto_submit_invoices", 0))
+
+    from misk_real_estate.pdc_management.cron.auto_invoice import build_pdc_row_invoice_items
+    from misk_real_estate.utils.company import get_sales_team
 
     for row in booking.pdc_schedule:
         if row.sales_invoice:
@@ -1185,25 +1432,12 @@ def generate_invoices_for_booking(booking_name):
         if row.status in ("Cancelled",):
             continue
 
-        # Use OA-FEE item for OA rows, this row's own unit for all others
-        item_code = (oa_item if row.installment_type == "Owners Association Fee" and oa_item
-                     else row.unit or _get_or_create_default_item(company))
         type_label = row.installment_type or "Installment"
         description = f"{type_label} — Cheque {row.cheque_no or 'TBC'} — Due {formatdate(row.cheque_date)}"
-
-        from misk_real_estate.pdc_management.cron.auto_invoice import (
-            _invoice_item_rate, _build_tax_rows_from_item_template
-        )
         taxes_and_charges = booking.taxes_and_charges or ""
-        if taxes_and_charges:
-            rate = _invoice_item_rate(
-                frappe._dict(amount=row.amount, net_amount=row.net_amount),
-                taxes_and_charges,
-            )
-            tax_rows = []
-        else:
-            tax_rows = _build_tax_rows_from_item_template(item_code)
-            rate = flt(row.net_amount or row.amount) if tax_rows else flt(row.amount)
+        items, tax_rows = build_pdc_row_invoice_items(
+            row, taxes_and_charges, oa_item, company, description, booking_name
+        )
 
         posting_date = getdate(booking.booking_date)
         due_date = max(posting_date, getdate(row.cheque_date)) if row.cheque_date else posting_date
@@ -1212,24 +1446,23 @@ def generate_invoices_for_booking(booking_name):
             "doctype": "Sales Invoice",
             "customer": booking.customer,
             "company": company,
+            "project": booking.project,
+            "cost_center": booking.cost_center,
             "posting_date": posting_date,
             "set_posting_time": 1,
             "due_date": due_date,
             "taxes_and_charges": taxes_and_charges,
             "taxes": tax_rows,
-            "items": [{
-                "item_code": item_code,
-                "qty": 1,
-                "rate": rate,
-                "description": description,
-            }],
+            "items": items,
+            "sales_team": get_sales_team(booking.sales_person),
             "custom_pdc_schedule_row": row.name,
             "custom_property_booking": booking_name,
-            "custom_property_unit": row.unit,
             "custom_payment_purpose": row.installment_type or "Installment",
         })
         si.flags.ignore_permissions = True
-        si.insert()  # Draft — finance reviews and submits manually
+        si.insert()  # Draft by default — finance reviews and submits manually
+        if auto_submit:
+            si.submit()
 
         # Link SI to PDC Schedule row and the PDC Entry's allocation row
         frappe.db.set_value("PDC Schedule", row.name, "sales_invoice", si.name)
@@ -1241,83 +1474,114 @@ def generate_invoices_for_booking(booking_name):
     frappe.logger().info(f"generate_invoices_for_booking: completed for {booking_name}")
 
 
-@frappe.whitelist()
-def create_missing_invoices(booking_name):
-    """
-    Manually create Sales Invoices (as Draft) for all PDC Schedule rows
-    that don't yet have one. Allows recovery when auto-creation failed,
-    or lets user create invoices manually before the cron runs.
-    Invoices are saved as Draft — user must submit them after review.
-    """
-    frappe.has_permission("Property Booking", "write", throw=True)
-    booking = frappe.get_doc("Property Booking", booking_name)
-    if booking.docstatus != 1:
-        frappe.throw(_("Booking must be submitted."))
-
-    from misk_real_estate.pdc_management.cron.auto_invoice import (
-        _invoice_item_rate, _build_tax_rows_from_item_template
-    )
+def _create_invoices_for_due_rows(booking, upto_date=None, submit=False):
+    """Create a Sales Invoice for every PDC Schedule row that doesn't have one
+    yet (skipping Cancelled) and is already due — cheque_date on or before
+    `upto_date` (default: today). Each invoice is posted on that row's own
+    cheque_date (from the table), not today, so backdated schedules land on
+    the correct historical period — matches the auto-invoice cron's
+    convention (auto_invoice.py::_create_invoice). Left as Draft unless
+    submit=True (only passed by the on-submit auto-creation, and only when
+    "Auto-submit Automatically Generated Invoices" is on in Misk Real Estate
+    Settings — the manual "Create Missing Invoices" button always leaves it
+    Draft for review). Returns the list of created Sales Invoice names."""
+    from misk_real_estate.pdc_management.cron.auto_invoice import build_pdc_row_invoice_items
+    from misk_real_estate.utils.company import get_sales_team
     from frappe.utils import formatdate
 
     company = booking.company or frappe.defaults.get_user_default("company") or "Misk Real Estate"
     settings = frappe.get_cached_doc("Misk Real Estate Settings")
     oa_item = getattr(settings, "oa_fee_item", None)
     taxes_and_charges = booking.taxes_and_charges or ""
+    upto = getdate(upto_date or today())
 
     created = []
     for row in booking.pdc_schedule:
         if row.sales_invoice or row.status == "Cancelled":
             continue
+        if not row.cheque_date or getdate(row.cheque_date) > upto:
+            continue  # not due yet — leave for the cron once it is
 
-        item_code = (oa_item if row.installment_type == "Owners Association Fee" and oa_item
-                     else row.unit or _get_or_create_default_item(company))
-
-        if taxes_and_charges:
-            rate = _invoice_item_rate(
-                frappe._dict(amount=row.amount, net_amount=row.net_amount),
-                taxes_and_charges,
-            )
-            tax_rows = []
-        else:
-            tax_rows = _build_tax_rows_from_item_template(item_code)
-            rate = flt(row.net_amount or row.amount) if tax_rows else flt(row.amount)
-
-        posting_date = getdate(today())
-        due_date = max(posting_date, getdate(row.cheque_date)) if row.cheque_date else posting_date
+        posting_date = getdate(row.cheque_date)
+        due_date = posting_date
         description = (f"{row.installment_type or 'Installment'} — "
                        f"Cheque {row.cheque_no or 'TBC'} — Due {formatdate(row.cheque_date)}")
+        items, tax_rows = build_pdc_row_invoice_items(
+            row, taxes_and_charges, oa_item, company, description, booking.name
+        )
 
         si = frappe.get_doc({
             "doctype": "Sales Invoice",
             "customer": booking.customer,
             "company": company,
+            "project": booking.project,
+            "cost_center": booking.cost_center,
             "posting_date": posting_date,
             "set_posting_time": 1,
             "due_date": due_date,
             "taxes_and_charges": taxes_and_charges,
             "taxes": tax_rows,
-            "items": [{
-                "item_code": item_code,
-                "qty": 1,
-                "rate": rate,
-                "description": description,
-            }],
+            "items": items,
+            "sales_team": get_sales_team(booking.sales_person),
             "custom_pdc_schedule_row": row.name,
-            "custom_property_booking": booking_name,
-            "custom_property_unit": row.unit,
+            "custom_property_booking": booking.name,
             "custom_payment_purpose": row.installment_type or "Installment",
         })
         si.flags.ignore_permissions = True
-        si.insert()  # Draft — user reviews and submits manually
+        si.insert()  # Draft by default — user reviews and submits manually
+        if submit:
+            si.submit()
         frappe.db.set_value("PDC Schedule", row.name, "sales_invoice", si.name)
         if row.pdc_entry:
             from misk_real_estate.pdc_management.doctype.pdc_entry.pdc_entry import link_invoice_to_allocation
             link_invoice_to_allocation(row.pdc_entry, booking.name, row.installment_type, si.name)
         created.append(si.name)
 
+    return created
+
+
+def _create_all_missing_invoices(booking):
+    """Shared by create_missing_invoices and bulk_create_missing_invoices:
+    the combined Booking Amount / Down Payment advance invoices (normally
+    created on submit, but missing if nothing was owed at that time, or the
+    invoice was since cancelled), plus any due PDC Schedule row
+    (Installment/OA Fee) that doesn't have one yet. Rows due in the future
+    are left for the cron to pick up on their own due date."""
+    created = []
+    for purpose in ("Booking Amount", "Down Payment"):
+        # _ensure_advance_invoice returns an already-existing invoice too —
+        # check first so "created" only ever lists genuinely new ones.
+        already = frappe.db.exists("Sales Invoice", {
+            "custom_property_booking": booking.name,
+            "custom_payment_purpose": purpose,
+            "docstatus": ("<", 2),
+        })
+        if already:
+            continue
+        si_name = _ensure_advance_invoice(booking, purpose, throw_if_zero=False)
+        if si_name:
+            created.append(si_name)
+    created += _create_invoices_for_due_rows(booking)
+    return created
+
+
+@frappe.whitelist()
+def create_missing_invoices(booking_name):
+    """
+    Manually create Sales Invoices (as Draft) for anything still owed and
+    not yet invoiced — see _create_all_missing_invoices. Invoices are saved
+    as Draft — user must submit them after review.
+    """
+    frappe.has_permission("Property Booking", "write", throw=True)
+    booking = frappe.get_doc("Property Booking", booking_name)
+    if booking.docstatus != 1:
+        frappe.throw(_("Booking must be submitted."))
+
+    created = _create_all_missing_invoices(booking)
+
     frappe.db.commit()
     if not created:
-        frappe.msgprint(_("All rows already have a Sales Invoice."), alert=True)
+        frappe.msgprint(_("No due rows are missing a Sales Invoice."), alert=True)
     else:
         frappe.msgprint(
             _("{0} draft Sales Invoice(s) created: {1}. Review and submit them from the Sales Invoices list.").format(
@@ -1328,22 +1592,31 @@ def create_missing_invoices(booking_name):
     return created
 
 
-def _get_or_create_default_item(company):
-    """Fallback item for invoice lines when unit item not usable."""
-    item = frappe.db.get_value("Item", {"item_name": "Real Estate Installment", "disabled": 0}, "name")
-    if item:
-        return item
-    i = frappe.get_doc({
-        "doctype": "Item",
-        "item_code": "RE-INSTALLMENT",
-        "item_name": "Real Estate Installment",
-        "item_group": "Services",
-        "is_sales_item": 1,
-        "is_purchase_item": 0,
-        "is_stock_item": 0,
-    })
-    i.insert(ignore_permissions=True)
-    return i.name
+@frappe.whitelist()
+def bulk_create_missing_invoices(names):
+    """List-view bulk action: create missing (due, not-yet-invoiced) Sales
+    Invoices for every selected, submitted Property Booking. Each booking is
+    isolated behind a savepoint so one bad booking doesn't abort the whole
+    batch. Returns {"ok": [{"name", "created"}], "failed": [{"name", "error"}]}."""
+    frappe.has_permission("Property Booking", "write", throw=True)
+    names = frappe.parse_json(names) if isinstance(names, str) else names
+
+    ok, failed = [], []
+    for name in names or []:
+        savepoint = f"bulk_inv_{len(ok) + len(failed)}"
+        frappe.db.savepoint(savepoint)
+        try:
+            booking = frappe.get_doc("Property Booking", name)
+            if booking.docstatus != 1:
+                frappe.throw(_("Booking must be submitted before creating invoices."))
+            created = _create_all_missing_invoices(booking)
+            ok.append({"name": name, "created": len(created)})
+        except Exception as e:
+            frappe.db.rollback(save_point=savepoint)
+            failed.append({"name": name, "error": str(e)})
+
+    frappe.db.commit()
+    return {"ok": ok, "failed": failed}
 
 
 @frappe.whitelist()
@@ -1415,12 +1688,11 @@ def check_contract_eligibility(booking):
         failures.append(_("Down Payment is not fully received yet (all units)."))
     pending = [
         r for r in booking.pdc_schedule
-        if r.installment_type in ("Installment", "Owners Association Fee", "Down Payment") and not r.pdc_entry
+        if r.installment_type in ("Installment", "Owners Association Fee") and not r.pdc_entry
     ]
     if pending:
         failures.append(
-            _("{0} PDC row(s) still need a PDC Entry registered "
-              "(Installments / Management Fee / Down Payment tranches).").format(
+            _("{0} PDC row(s) still need a PDC Entry registered (Installments / Management Fee).").format(
                 len(pending)
             )
         )
@@ -1439,7 +1711,7 @@ def create_sales_agreement(booking_name):
     if failures:
         frappe.throw("<br>".join(failures), title=_("Not Eligible for Contract Generation"))
 
-    existing = frappe.db.exists("Sales Agreement", {"property_booking": booking_name})
+    existing = frappe.db.exists("Sales Agreement", {"property_booking": booking_name, "docstatus": ("!=", 2)})
     if existing:
         return existing
 
@@ -1450,14 +1722,16 @@ def create_sales_agreement(booking_name):
 
 @frappe.whitelist()
 def get_sales_agreement(booking_name):
-    """Existing Sales Agreement name for this booking, or None."""
-    return frappe.db.exists("Sales Agreement", {"property_booking": booking_name}) or None
+    """Existing (non-cancelled) Sales Agreement name for this booking, or None."""
+    return frappe.db.exists("Sales Agreement", {"property_booking": booking_name, "docstatus": ("!=", 2)}) or None
 
 
 @frappe.whitelist()
 def resolve_customer_for_quotation(quotation_name):
     """Return (and auto-create if needed) the Customer for a Quotation.
     Converts Lead → Customer automatically when party_type is Lead."""
+    if not quotation_name:
+        return ""
     quotation = frappe.get_doc("Quotation", quotation_name)
     if quotation.quotation_to == "Lead":
         return _get_or_create_customer_from_lead(quotation.party_name)

@@ -25,18 +25,90 @@ frappe.ui.form.on("Property Booking", {
 		frm.set_query("customer_bank_account", () => ({
 			filters: { party_type: "Customer", party: frm.doc.customer || "" },
 		}));
+
+		// Tax template — scoped to the booking's company
+		frm.set_query("taxes_and_charges", () => ({
+			filters: { company: frm.doc.company || "" },
+		}));
+
+		// Project / Cost Center — scoped to the booking's company, header + per-unit
+		frm.set_query("project", () => ({ filters: { company: frm.doc.company || "" } }));
+		frm.set_query("cost_center", () => ({ filters: { company: frm.doc.company || "", is_group: 0 } }));
+		frm.set_query("project", "property_unit", () => ({ filters: { company: frm.doc.company || "" } }));
+		frm.set_query("cost_center", "property_unit", () => ({ filters: { company: frm.doc.company || "", is_group: 0 } }));
+
+		// PDC Schedule row's Unit (post-submit reassignment) — only this booking's own units
+		frm.set_query("unit", "pdc_schedule", () => ({
+			filters: { name: ["in", (frm.doc.property_unit || []).map((r) => r.unit).filter(Boolean)] },
+		}));
+	},
+
+	// First Installment Date — re-date every Installment row one month apart
+	// starting from this date, e.g. setting 2026-03-01 fills 2026-03-01,
+	// 2026-04-01, 2026-05-01, ... in row order. Owners Association Fee rows
+	// move too — same convention as generate_pdc_schedule() itself (OA is
+	// always due alongside the last installment) — so they're re-dated to
+	// match the new last installment date, keeping that invariant intact.
+	// Same non-destructive-within-session convention as cheque_prefix below:
+	// a later date tweak leaves rows the user hand-edited since then alone,
+	// but on the FIRST use per session (no baseline yet) applies to every row.
+	first_installment_date(frm) {
+		const base = frm.doc.first_installment_date;
+		if (!base) return;
+		const last = frm._last_generated_installment_dates;
+		const generated = {};
+		let last_installment_value = null;
+
+		(frm.doc.pdc_schedule || []).filter(r => r.installment_type === "Installment").forEach((r, i) => {
+			const value = frappe.datetime.add_months(base, i);
+			generated[r.name] = value;
+			last_installment_value = value;
+
+			const cur = r.cheque_date;
+			if (!last || !cur || cur === last[r.name]) {
+				frappe.model.set_value(r.doctype, r.name, "cheque_date", value);
+			}
+		});
+
+		if (last_installment_value) {
+			(frm.doc.pdc_schedule || []).filter(r => r.installment_type === "Owners Association Fee").forEach(r => {
+				generated[r.name] = last_installment_value;
+				const cur = r.cheque_date;
+				if (!last || !cur || cur === last[r.name]) {
+					frappe.model.set_value(r.doctype, r.name, "cheque_date", last_installment_value);
+				}
+			});
+		}
+
+		// Only remember a baseline when there were actually rows to (re)date —
+		// e.g. this field set BEFORE the very first save, while the PDC
+		// Schedule table is still empty client-side (the server fills it in
+		// on save instead — see generate_pdc_schedule). Recording an empty-
+		// but-truthy {} here would make every future edit's `!last` fallback
+		// never fire again this session, since `last[r.name]` is undefined
+		// for every real row that shows up after that save.
+		if (Object.keys(generated).length) {
+			frm._last_generated_installment_dates = generated;
+		}
+		frm.refresh_field("pdc_schedule");
+		_check_pdc_date_order(frm);
 	},
 
 	// Cheque No Prefix — auto-number every PDC row starting from this value, e.g.
 	// entering "100" fills 100, 101, 102, ... (a trailing non-numeric prefix like
 	// "CHQ-100" is kept fixed while "100" increments, zero-padding preserved).
 	// A prefix with no trailing digits is just repeated on every row as-is.
-	// Non-destructive: rows the user has hand-edited (value differs from what we
-	// last auto-generated for that row) are left untouched.
+	// Non-destructive ONLY within the same page session: once we've auto-filled
+	// once here, a later prefix tweak leaves rows the user hand-edited since
+	// then untouched. `_last_generated_cheque_nos` doesn't survive a reload, so
+	// on the FIRST use per session (e.g. opening an already-submitted booking,
+	// which always already has real cheque numbers from submit time) there's no
+	// baseline to compare against — apply to every row rather than treating
+	// pre-existing values as "hand-edited" and silently skipping all of them.
 	cheque_prefix(frm) {
 		const raw = (frm.doc.cheque_prefix || "").trim();
 		const match = raw.match(/^(.*?)(\d+)$/);
-		const last = frm._last_generated_cheque_nos || {};
+		const last = frm._last_generated_cheque_nos;
 		const generated = {};
 
 		(frm.doc.pdc_schedule || []).filter(r => r.is_pdc).forEach((r, i) => {
@@ -49,18 +121,23 @@ frappe.ui.form.on("Property Booking", {
 			generated[r.name] = value;
 
 			const cur = (r.cheque_no || "").trim();
-			if (!cur || cur === last[r.name]) {
+			if (!last || !cur || cur === last[r.name]) {
 				frappe.model.set_value(r.doctype, r.name, "cheque_no", value);
 			}
 		});
 
-		frm._last_generated_cheque_nos = generated;
+		// Same reasoning as first_installment_date above — don't record an
+		// empty-but-truthy {} baseline when there were no rows yet to number.
+		if (Object.keys(generated).length) {
+			frm._last_generated_cheque_nos = generated;
+		}
 		frm.refresh_field("pdc_schedule");
 	},
 
 	// ── Refresh — build action buttons based on state ─────────────────────────
 	refresh(frm) {
 		frm.trigger("set_unit_filter");
+		_check_pdc_date_order(frm);
 
 		// Advance payment buttons (Booking Amount / Down Payment) — only once the
 		// booking has cleared the full approval workflow (Confirmed / docstatus 1).
@@ -84,17 +161,6 @@ frappe.ui.form.on("Property Booking", {
 		}
 
 		if (frm.doc.docstatus !== 1) return;
-
-		const has_pdc = (frm.doc.pdc_schedule || []).some(r => r.pdc_entry);
-
-		// PDC Schedule is locked (read-only) on the submitted form itself — Frappe
-		// doesn't support unlocking a submitted child table for inline editing.
-		// "Allow Edit" opens a dialog with an editable copy of the rows instead;
-		// changes are applied server-side, blocked once any row has a PDC Entry
-		// (server-enforced — see _validate_pdc_schedule_not_locked in property_booking.py).
-		if (!has_pdc) {
-			frm.add_custom_button(__("Allow Edit"), () => _edit_pdc_schedule(frm), __("PDC"));
-		}
 
 		// View PDC Entries — creates them on the fly if none exist yet, then opens the list.
 		frm.add_custom_button(__("PDC Entries"), () => {
@@ -180,12 +246,39 @@ frappe.ui.form.on("Property Booking", {
 			}, __("Actions"));
 		}
 
-		// Create Missing Invoices — manual fallback when auto-creation failed or user wants draft review
-		const missing_si = (frm.doc.pdc_schedule || []).some(r => !r.sales_invoice && r.status !== "Cancelled");
+		// Create PDC Entries — manual trigger, mirrors the list-view bulk action
+		// ("PDC Entries" under View does this too, on demand, then navigates —
+		// this one is explicit/discoverable under Actions, matching the list view).
+		const missing_pdc = (frm.doc.pdc_schedule || []).some(r => r.is_pdc && !r.pdc_entry && r.status !== "Cancelled");
+		if (missing_pdc) {
+			frm.add_custom_button(__("Create PDC Entries"), () => {
+				frappe.confirm(
+					__("Create PDC Entries for all PDC schedule rows that don't have one yet?"),
+					() => {
+						frappe.call({
+							method: "misk_real_estate.real_estate.doctype.property_booking.property_booking.create_pdc_entries",
+							args: { booking_name: frm.doc.name },
+							freeze: true,
+							freeze_message: __("Creating PDC Entries..."),
+							callback(r) {
+								if (!r.exc) frm.reload_doc();
+							},
+						});
+					}
+				);
+			}, __("Actions"));
+		}
+
+		// Create Missing Invoices — manual fallback when auto-creation failed or user wants draft
+		// review. Covers both the combined Booking Amount/Down Payment advance invoices (can't
+		// tell client-side whether one already exists, so this just checks something is owed —
+		// the server-side call is a safe no-op if it's already invoiced) and due PDC rows.
+		const missing_si = (frm.doc.pdc_schedule || []).some(r => !r.sales_invoice && r.status !== "Cancelled")
+			|| (frm.doc.property_unit || []).some(r => flt(r.booking_amount) > 0 || flt(r.down_payment_amount) > 0);
 		if (missing_si) {
 			frm.add_custom_button(__("Create Missing Invoices"), () => {
 				frappe.confirm(
-					__("Create draft Sales Invoices for all PDC rows that don't have one yet? You can review and submit them before they become final."),
+					__("Create draft Sales Invoices for the Booking Amount/Down Payment (if not already invoiced) and any PDC row that doesn't have one yet? You can review and submit them before they become final."),
 					() => {
 						frappe.call({
 							method: "misk_real_estate.real_estate.doctype.property_booking.property_booking.create_missing_invoices",
@@ -254,6 +347,21 @@ frappe.ui.form.on("Property Booking", {
 		}, 500);
 	},
 
+	// The banner is easy to scroll past on a 39-row table, so say it once more
+	// on the way out. Deliberately NOT a block: a schedule can legitimately be
+	// saved mid-edit, and the approvers downstream see the same banner.
+	before_save(frm) {
+		const bad = _backward_installments(frm);
+		if (bad.length) {
+			frappe.msgprint({
+				title: __("Instalment dates run backwards"),
+				indicator: "orange",
+				message: __("Saving anyway. Check these rows \u2014 a date earlier than the row above it will be invoiced years early:")
+					+ "<br><br>" + _describe_backward(bad).join("<br>"),
+			});
+		}
+	},
+
 	company(frm) {
 		// Only auto-fill default tax template when NOT coming from a Quotation
 		if (frm.doc.company && !frm.doc.taxes_and_charges && !frm.doc.quotation) {
@@ -272,19 +380,60 @@ frappe.ui.form.on("Property Booking", {
 		_cache_tax_rate(frm);
 	},
 
-	// ── Unit filter — only show units in selected building ───────────────────
+	// Booking-level Project/Cost Center/Payment Plan are the default for every
+	// unit row — push into rows that don't already have their own value set.
+	// Rows a user has explicitly overridden (or already inherited) are left
+	// untouched.
+	project(frm)       { _fill_blank_unit_field(frm, "project"); },
+	cost_center(frm)   { _fill_blank_unit_field(frm, "cost_center"); },
+	payment_plan(frm)  { _fill_blank_unit_field(frm, "payment_plan"); },
+
+	// ── Unit filter — only show units in selected building + this booking's
+	// own Company (unit's own company override, else its Building's) ─────────
 	set_unit_filter(frm) {
 		frm.set_query("unit", "property_unit", (doc, cdt, cdn) => {
 			const row = locals[cdt][cdn];
 			const filters = { unit_status: "Available" };
-			if (row.building) filters["item_group"] = row.building;
-			return { filters };
+			if (row.building) filters["building"] = row.building;
+			if (frm.doc.company) filters["company"] = frm.doc.company;
+			return {
+				query: "misk_real_estate.utils.company.get_units_for_company",
+				filters,
+			};
 		});
 	},
 
-	pdc_schedule_add(frm)    { _check_pdc_total(frm); },
-	pdc_schedule_remove(frm) { _check_pdc_total(frm); },
+	// A manually added row has no declared default for Seq (unlike is_pdc,
+	// which defaults to 1) — number it after the highest existing row so it
+	// doesn't show 0.
+	pdc_schedule_add(frm, cdt, cdn) {
+		const max_seq = (frm.doc.pdc_schedule || []).reduce((m, r) => Math.max(m, cint(r.sequence_no)), 0);
+		frappe.model.set_value(cdt, cdn, "sequence_no", max_seq + 1);
+		_check_pdc_total(frm);
+		_check_pdc_date_order(frm);
+	},
+	pdc_schedule_remove(frm) {
+		_check_pdc_total(frm);
+		_check_pdc_date_order(frm);
+	},
+
+	// New unit rows default to the booking's own Project/Cost Center/Payment
+	// Plan — still overridable per row.
+	property_unit_add(frm, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		if (!row.project) row.project = frm.doc.project;
+		if (!row.cost_center) row.cost_center = frm.doc.cost_center;
+		if (!row.payment_plan) row.payment_plan = frm.doc.payment_plan;
+	},
 });
+
+function _fill_blank_unit_field(frm, fieldname) {
+	(frm.doc.property_unit || []).forEach((row) => {
+		if (!row[fieldname]) {
+			frappe.model.set_value(row.doctype, row.name, fieldname, frm.doc[fieldname]);
+		}
+	});
+}
 
 // ── Property Details — single-row table, mirrors Reservation's Units grid ────
 frappe.ui.form.on("Property Booking Unit", {
@@ -294,6 +443,25 @@ frappe.ui.form.on("Property Booking Unit", {
 			frappe.model.set_value(cdt, cdn, "unit_price", "");
 		}
 		frm.trigger("set_unit_filter");
+
+		// Always sync Project/Cost Center to the Building just picked — same
+		// treatment as unit/unit_price just above, and for the same reason:
+		// changing Building on a row that already had them filled (e.g.
+		// picked AZZ by mistake, then corrected it to REEF) must not leave
+		// the OLD building's Project/Cost Center behind. Mirrors the
+		// server-side default in _fill_unit_dimensions (property_booking.py)
+		// so it shows immediately instead of waiting for the next save.
+		const row = locals[cdt][cdn];
+		if (row.building) {
+			frappe.db.get_value("Item Group", row.building, ["project", "cost_center"], (r) => {
+				if (!r) return;
+				frappe.model.set_value(cdt, cdn, "project", r.project || "");
+				frappe.model.set_value(cdt, cdn, "cost_center", r.cost_center || "");
+			});
+		} else {
+			frappe.model.set_value(cdt, cdn, "project", "");
+			frappe.model.set_value(cdt, cdn, "cost_center", "");
+		}
 	},
 
 	unit(frm, cdt, cdn) {
@@ -332,22 +500,37 @@ frappe.ui.form.on("Property Booking Unit", {
 	payment_plan(frm, cdt, cdn)   { _recalculate_row(frm, cdt, cdn); },
 
 	down_payment_percentage(frm, cdt, cdn) {
-		// % of unit_price → calculate amount
+		// % of unit_price → calculate amount. Guarded by _skip_dp_sync (see
+		// down_payment_amount below) — without it, this and down_payment_amount
+		// call each other back-to-back: typing an amount computes % (rounded to
+		// 3dp), which immediately re-computes amount FROM that rounded %,
+		// silently drifting the user's typed value (e.g. 16000 -> 15999.984).
+		if (frm._skip_dp_sync) return;
 		const row = locals[cdt][cdn];
 		const price = flt(row.unit_price);
 		const pct = flt(row.down_payment_percentage);
 		if (!price || !pct) return;
-		frappe.model.set_value(cdt, cdn, "down_payment_amount", flt((price * pct / 100).toFixed(3)));
+		frm._skip_dp_sync = true;
+		frappe.model.set_value(cdt, cdn, "down_payment_amount", flt((price * pct / 100).toFixed(3)))
+			.then(() => { frm._skip_dp_sync = false; });
 		_recalc_installment_row(frm, cdt, cdn);
 	},
 
 	down_payment_amount(frm, cdt, cdn) {
-		// Amount → back-calculate % against unit_price
+		// Amount → back-calculate % against unit_price. See down_payment_percentage
+		// above for why _skip_dp_sync exists — it holds while the triggered
+		// set_value's own change-event chain runs (set_value's trigger fires
+		// async, so the flag must be cleared via .then(), not right after the
+		// call) so the reverse handler doesn't bounce a rounded % back into a
+		// slightly-off amount.
+		if (frm._skip_dp_sync) return;
 		const row = locals[cdt][cdn];
 		const price = flt(row.unit_price);
 		const dp = flt(row.down_payment_amount);
 		if (!price || !dp) return;
-		frappe.model.set_value(cdt, cdn, "down_payment_percentage", flt((dp / price * 100).toFixed(3)));
+		frm._skip_dp_sync = true;
+		frappe.model.set_value(cdt, cdn, "down_payment_percentage", flt((dp / price * 100).toFixed(3)))
+			.then(() => { frm._skip_dp_sync = false; });
 		_recalc_installment_row(frm, cdt, cdn);
 	},
 });
@@ -368,13 +551,20 @@ function _recalculate_row(frm, cdt, cdn) {
 	if (!price) return;
 
 	// Down payment conversion — independent of payment plan, so changing
-	// unit price / booking amount keeps the down payment in sync.
+	// unit price / booking amount keeps the down payment in sync. Same
+	// _skip_dp_sync guard as the down_payment_amount/percentage handlers —
+	// setting one here would otherwise trigger that field's own handler,
+	// which would try to compute the other one right back.
 	const dp_amount = flt(row.down_payment_amount);
 	const dp_pct = flt(row.down_payment_percentage);
 	if (dp_amount > 0) {
-		frappe.model.set_value(cdt, cdn, "down_payment_percentage", flt((dp_amount / price * 100).toFixed(3)));
+		frm._skip_dp_sync = true;
+		frappe.model.set_value(cdt, cdn, "down_payment_percentage", flt((dp_amount / price * 100).toFixed(3)))
+			.then(() => { frm._skip_dp_sync = false; });
 	} else if (dp_pct > 0) {
-		frappe.model.set_value(cdt, cdn, "down_payment_amount", flt((price * dp_pct / 100).toFixed(3)));
+		frm._skip_dp_sync = true;
+		frappe.model.set_value(cdt, cdn, "down_payment_amount", flt((price * dp_pct / 100).toFixed(3)))
+			.then(() => { frm._skip_dp_sync = false; });
 	}
 
 	// Installments need a plan.
@@ -406,6 +596,12 @@ function _recalculate_row(frm, cdt, cdn) {
 
 // ── PDC Schedule: recalc net/tax when user edits Total Amount ────────────────
 frappe.ui.form.on("PDC Schedule", {
+	// Real-time: the banner and the toast appear as soon as the date leaves the
+	// field, not at save time.
+	cheque_date(frm, cdt, cdn) { _check_pdc_date_order(frm, cdn); },
+	// Retyping the type changes which rows are compared at all.
+	installment_type(frm, cdt, cdn) { _check_pdc_date_order(frm, cdn); },
+
 	amount(frm, cdt, cdn) {
 		const apply = (rate) => {
 			const total = flt(locals[cdt][cdn].amount);
@@ -484,6 +680,79 @@ function _check_pdc_total(frm) {
 		const colors = { "Draft": "gray", "Confirmed": "blue", "Closed": "green", "Cancelled": "red" };
 		frm.page.set_indicator(frm.doc.status, colors[frm.doc.status] || "gray");
 	}
+}
+
+// ── PDC Schedule: instalment dates must run forwards ─────────────────────────
+// A row dated before the row above it is almost always a mistyped YEAR (the day
+// and month come out right, the year stays on the booking year). Nothing used
+// to notice: the row looked due, so the auto-invoice job billed the customer up
+// to three years early, and it only ever surfaced as a customer complaint.
+//
+// ONLY Instalment rows are compared, and only against the previous Instalment.
+// Booking Amount, Down Payment and Owners Association Fee are billed on their
+// own terms and may legitimately sit on any date, so they are skipped entirely
+// rather than compared against their neighbours.
+function _backward_installments(frm) {
+	const rows = (frm.doc.pdc_schedule || []).filter(
+		(r) => r.installment_type === "Installment" && r.cheque_date
+	);
+	const bad = [];
+	for (let i = 1; i < rows.length; i++) {
+		// cheque_date is held in system format (YYYY-MM-DD), so a plain string
+		// compare is a date compare.
+		if (rows[i].cheque_date < rows[i - 1].cheque_date) {
+			bad.push({ row: rows[i], prev: rows[i - 1] });
+		}
+	}
+	return bad;
+}
+
+function _describe_backward(bad) {
+	return bad.map((b) =>
+		__("Row {0}: {1} is before row {2} ({3})", [
+			b.row.idx,
+			frappe.datetime.str_to_user(b.row.cheque_date),
+			b.prev.idx,
+			frappe.datetime.str_to_user(b.prev.cheque_date),
+		])
+	);
+}
+
+// Debounced per form: setting First Installment Date re-dates up to 40 rows in
+// one go, and each one fires the child trigger. Without this the user would get
+// forty banners and forty toasts for a single action.
+// `edited` is the name of the row the user just touched, when there is one.
+// The toast then speaks about THAT row rather than whichever offender happens
+// to be last in the table, which is what the user is looking at.
+function _check_pdc_date_order(frm, edited) {
+	if (!frm._date_order_check) {
+		frm._date_order_check = frappe.utils.debounce((edited_row) => {
+			const bad = _backward_installments(frm);
+			if (!bad.length) {
+				if (frm._date_order_flagged) {
+					frm.dashboard.clear_headline();
+					frm._date_order_flagged = false;
+				}
+				return;
+			}
+			frm._date_order_flagged = true;
+			frm.dashboard.set_headline(
+				`<div class="text-danger"><b>${__("Instalment dates run backwards")}</b><br>`
+				+ _describe_backward(bad).join("<br>")
+				+ `</div>`
+			);
+			if (edited_row) {
+				const i = bad.findIndex((b) => b.row.name === edited_row);
+				// Only shout when the row just edited is itself out of order. Fixing
+				// one row while others are still wrong shouldn't fire a toast about
+				// a row the user isn't looking at - the banner already lists those.
+				if (i !== -1) {
+					frappe.show_alert({ message: _describe_backward(bad)[i], indicator: "red" }, 10);
+				}
+			}
+		}, 300);
+	}
+	frm._date_order_check(edited);
 }
 
 // ── Advance Payments: Booking Amount & Down Payment invoice/payment buttons ───
@@ -599,61 +868,16 @@ function _cache_tax_rate(frm, callback) {
 	});
 }
 
-// ── PDC Schedule edit (post-submit) ──────────────────────────────────────────
-// The submitted form's own PDC Schedule grid can't be unlocked for inline
-// editing (Frappe always renders a submitted child table read-only). Instead,
-// open a dialog with an independent editable copy of the rows and push
-// changes back through a dedicated server call — blocked once any row has a
-// PDC Entry (see _validate_pdc_schedule_not_locked / update_pdc_schedule in
-// property_booking.py).
-function _edit_pdc_schedule(frm) {
-	const dialog = new frappe.ui.Dialog({
-		title: __("Edit PDC Schedule"),
-		size: "extra-large",
-		fields: [{
-			fieldname: "pdc_rows",
-			fieldtype: "Table",
-			label: __("PDC Schedule"),
-			cannot_add_rows: true,
-			cannot_delete_rows: true,
-			in_place_edit: false,
-			fields: [
-				{ fieldname: "row_name", fieldtype: "Data", hidden: 1 },
-				{ fieldname: "unit", label: __("Unit"), fieldtype: "Data", read_only: 1, in_list_view: 1 },
-				{ fieldname: "installment_type", label: __("Type"), fieldtype: "Select",
-					options: "Booking Amount\nDown Payment\nInstallment\nOwners Association Fee",
-					in_list_view: 1, columns: 2 },
-				{ fieldname: "cheque_date", label: __("Cheque Date"), fieldtype: "Date", in_list_view: 1 },
-				{ fieldname: "cheque_no", label: __("Cheque No"), fieldtype: "Data", in_list_view: 1 },
-				{ fieldname: "amount", label: __("Total Amount"), fieldtype: "Currency", in_list_view: 1 },
-			],
-			data: (frm.doc.pdc_schedule || []).map((r) => ({
-				row_name: r.name,
-				unit: r.unit,
-				installment_type: r.installment_type,
-				cheque_date: r.cheque_date,
-				cheque_no: r.cheque_no,
-				amount: r.amount,
-			})),
-		}],
-		primary_action_label: __("Save"),
-		primary_action(values) {
-			frappe.call({
-				method: "misk_real_estate.real_estate.doctype.property_booking.property_booking.update_pdc_schedule",
-				args: { booking_name: frm.doc.name, rows: values.pdc_rows },
-				freeze: true,
-				freeze_message: __("Updating PDC Schedule..."),
-				callback(r) {
-					if (!r.exc) {
-						dialog.hide();
-						frappe.show_alert({ message: __("PDC Schedule updated."), indicator: "green" });
-						frm.reload_doc();
-					}
-				},
-			});
-		},
-	});
-	dialog.show();
+// unit_breakdown is stored as a JSON string (see _combined_pdc_row in
+// property_booking.py) — parse it into "UNIT-A, UNIT-B" for display on a
+// combined row (unit field blank). Returns "" for single-unit rows.
+function _units_for_pdc_row(row) {
+	if (!row.unit_breakdown) return "";
+	try {
+		return JSON.parse(row.unit_breakdown).map((c) => c.unit).join(", ");
+	} catch (e) {
+		return "";
+	}
 }
 
 // ── PDC Schedule visual grouping ─────────────────────────────────────────────
@@ -676,13 +900,12 @@ function _style_pdc_schedule(frm) {
 		grid.wrapper.find(".grid-row[data-name]").each(function() {
 			const row = rowMap[$(this).data("name")];
 			if (!row) return;
-			// Down Payment / OA Fee rows are still generated, still invoiced (cron /
-			// All-at-Once) and still get PDC Entries — only hidden here so this table
-			// reads as pure cheque-Installment schedule. Edit via "Allow Edit" dialog
-			// or the Cheque Prefix auto-fill still reach every row regardless.
-			if (row.installment_type !== "Installment") {
-				$(this).hide();
-				return;
+			// Combined row (one cheque covering several units on the same due
+			// date) — the header `unit` field is blank, so show the unit list
+			// from unit_breakdown instead of a blank cell.
+			const units = _units_for_pdc_row(row);
+			if (!row.unit && units) {
+				$(this).find('.grid-static-col[data-fieldname="unit"] .static-area').text(units);
 			}
 			$(this).find(".data-row").css("background-color", colors[row.installment_type] || "#fff");
 		});

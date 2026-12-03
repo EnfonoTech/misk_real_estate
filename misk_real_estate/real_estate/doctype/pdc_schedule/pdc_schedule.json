@@ -18,7 +18,8 @@
   "status",
   "sales_invoice",
   "payment_entry",
-  "pdc_entry"
+  "pdc_entry",
+  "unit_breakdown"
  ],
  "fields": [
   {
@@ -27,15 +28,16 @@
    "label": "Seq"
   },
   {
+   "allow_on_submit": 1,
    "columns": 2,
    "fieldname": "unit",
    "fieldtype": "Link",
    "in_list_view": 1,
    "label": "Unit",
-   "options": "Item",
-   "read_only": 1
+   "options": "Item"
   },
   {
+   "allow_on_submit": 1,
    "columns": 2,
    "fieldname": "installment_type",
    "fieldtype": "Select",
@@ -52,6 +54,7 @@
    "label": "PDC"
   },
   {
+   "allow_on_submit": 1,
    "columns": 2,
    "fieldname": "cheque_date",
    "fieldtype": "Date",
@@ -59,6 +62,7 @@
    "label": "Cheque Date"
   },
   {
+   "allow_on_submit": 1,
    "columns": 2,
    "fieldname": "net_amount",
    "fieldtype": "Currency",
@@ -66,6 +70,7 @@
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
    "columns": 2,
    "fieldname": "tax_amount",
    "fieldtype": "Currency",
@@ -73,6 +78,7 @@
    "read_only": 1
   },
   {
+   "allow_on_submit": 1,
    "columns": 2,
    "fieldname": "amount",
    "fieldtype": "Currency",
@@ -81,6 +87,7 @@
    "reqd": 1
   },
   {
+   "allow_on_submit": 1,
    "columns": 2,
    "fieldname": "cheque_no",
    "fieldtype": "Data",
@@ -94,7 +101,7 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "Status",
-   "options": "Pending\nSent to Bank\nIn Batch\nDeposited\nCleared\nBounced\nSubstituted\nCancelled",
+   "options": "Pending\nSent to Bank\nIn Batch\nDeposited\nPartially Cleared\nCleared\nBounced\nSubstituted\nCancelled",
    "read_only": 1
   },
   {
@@ -124,6 +131,12 @@
   {
    "fieldname": "column_break_hxjk",
    "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "unit_breakdown",
+   "fieldtype": "JSON",
+   "hidden": 1,
+   "label": "Unit Breakdown"
   }
  ],
  "istable": 1,

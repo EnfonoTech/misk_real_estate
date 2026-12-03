@@ -14,12 +14,14 @@
   "booking_amount",
   "down_payment_percentage",
   "down_payment_amount",
-  "down_payment_plan",
   "column_break_pbu3",
   "payment_plan",
   "owners_association_fee",
   "number_of_installments",
-  "monthly_installment"
+  "monthly_installment",
+  "column_break_pbu4",
+  "project",
+  "cost_center"
  ],
  "fields": [
   {
@@ -86,15 +88,6 @@
    "label": "Down Payment Amount"
   },
   {
-   "columns": 2,
-   "fieldname": "down_payment_plan",
-   "fieldtype": "Link",
-   "in_list_view": 1,
-   "label": "Down Payment Plan",
-   "options": "Down Payment Plan",
-   "description": "Optional — splits the Down Payment into tranches. Leave blank to invoice it in full, upfront."
-  },
-  {
    "fieldname": "column_break_pbu3",
    "fieldtype": "Column Break"
   },
@@ -128,6 +121,26 @@
    "in_list_view": 1,
    "label": "Monthly Installment",
    "read_only": 1
+  },
+  {
+   "fieldname": "column_break_pbu4",
+   "fieldtype": "Column Break"
+  },
+  {
+   "columns": 2,
+   "fieldname": "project",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Project",
+   "options": "Project"
+  },
+  {
+   "columns": 2,
+   "fieldname": "cost_center",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Cost Center",
+   "options": "Cost Center"
   }
  ],
  "istable": 1,
