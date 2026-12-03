@@ -146,6 +146,14 @@ fixtures = [
     },
     {
         "dt": "Item",
+        # OA-FEE must export with item_defaults EMPTY. ERPNext adds a defaults
+        # row the moment the item is opened on a site, and a re-export then
+        # ships that site's own company and warehouse to every other site -
+        # production ended up with a default pointing at the dev company
+        # "misk" and warehouse "Stores - M", neither of which exists there.
+        # Child rows can't be excluded by a filter, so strip them by hand after
+        # `bench export-fixtures`. OA-FEE is a service item; it has no use for
+        # a warehouse on any site.
         "filters": [["item_code", "=", "OA-FEE"]]
     },
     {
